@@ -9,12 +9,7 @@
       "Bash(rustc --version)",
       "Bash(git status*)",
       "Bash(git diff*)",
-      "Bash(git log*)",
-      "PowerShell(wsl.exe -l -q)",
-      "PowerShell(wsl.exe -d Ubuntu -e bash -lc \"export CARGO_TARGET_DIR=~/.cargo-target/pep-sidecar RUSTFLAGS='-D warnings'; cargo fmt*)",
-      "PowerShell(wsl.exe -d Ubuntu -e bash -lc \"export CARGO_TARGET_DIR=~/.cargo-target/pep-sidecar RUSTFLAGS='-D warnings'; cargo clippy*)",
-      "PowerShell(wsl.exe -d Ubuntu -e bash -lc \"export CARGO_TARGET_DIR=~/.cargo-target/pep-sidecar RUSTFLAGS='-D warnings'; cargo test*)",
-      "PowerShell(wsl.exe -d Ubuntu -e bash -lc \"export CARGO_TARGET_DIR=~/.cargo-target/pep-sidecar RUSTFLAGS='-D warnings'; cargo check*)"
+      "Bash(git log*)"
     ],
     "deny": [
       "Bash(rm -rf *)",
@@ -31,17 +26,21 @@
         "hooks": [
           {
             "type": "command",
-            "command": "wsl.exe",
-            "args": [
-              "-d",
-              "Ubuntu",
-              "-e",
-              "bash",
-              "-lc",
-              "export CARGO_TARGET_DIR=~/.cargo-target/pep-sidecar RUSTFLAGS='-D warnings'; test -f Cargo.toml || exit 0; cargo check --all-targets --quiet"
-            ],
+            "command": "f=$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get(\"tool_input\") or {}).get(\"file_path\") or (d.get(\"tool_response\") or {}).get(\"filePath\") or \"\")'); case \"$f\" in *.rs|*/Cargo.toml|*/Cargo.lock) ;; *) exit 0;; esac; cd \"${CLAUDE_PROJECT_DIR:-.}\" && test -f Cargo.toml || exit 0; export CARGO_TARGET_DIR=\"$HOME/.cargo-target/pep-sidecar\" RUSTFLAGS='-D warnings'; cargo check --all-targets --quiet --color never",
             "timeout": 300,
-            "statusMessage": "cargo check (WSL)"
+            "statusMessage": "cargo check"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"${CLAUDE_PROJECT_DIR:-.}\" && test -f Cargo.toml || exit 0; if git diff --quiet HEAD -- '*.rs' Cargo.toml Cargo.lock && [ -z \"$(git ls-files --others --exclude-standard -- '*.rs')\" ]; then exit 0; fi; export CARGO_TARGET_DIR=\"$HOME/.cargo-target/pep-sidecar\" RUSTFLAGS='-D warnings'; out=$(cargo check --all-targets --quiet --color never 2>&1) && exit 0; printf 'cargo check failed on the uncommitted Rust changes (Stop hook):\\n%s\\n' \"$(printf '%s\\n' \"$out\" | tail -40)\" >&2; exit 2",
+            "timeout": 600,
+            "asyncRewake": true
           }
         ]
       }

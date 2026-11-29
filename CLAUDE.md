@@ -7,7 +7,7 @@ Every session starts from the team memory: its principles, footguns and workflow
 ## 1. Project Overview
 `pep-sidecar` is an OS-isolated, stateful OAuth-native Policy Enforcement Point (PEP) sidecar for AI agent payments and tool execution, written in Rust `1.97.1` (Edition `2024`; `rust-version` is also `1.97.1`, so no older compiler is claimed or supported). Everything architectural is specified in `@SPEC.md`.
 ## 2. Mandatory Verification Loop (Run After Every Edit)
-`cargo` is not installed on Windows; run all `cargo` commands inside WSL2 (`wsl.exe`) with `CARGO_TARGET_DIR=$HOME/.cargo-target/pep-sidecar` and `RUSTFLAGS='-D warnings'`.
+`cargo` is not installed on Windows; run all `cargo` commands inside WSL2 (`wsl.exe`, or directly when the session already runs in WSL) with `CARGO_TARGET_DIR=$HOME/.cargo-target/pep-sidecar` and `RUSTFLAGS='-D warnings'`.
 Never declare a task complete until all eight commands pass with zero warnings:
 ```bash
 cargo fmt --check
@@ -20,6 +20,7 @@ PEP_SECRETS_DIR=/nonexistent docker compose config --quiet
 cargo test --release --test rv5_attacks -- --ignored --nocapture --test-threads=1
 ```
 `cargo deny check` applies `deny.toml` (advisories, licences, bans, sources) and needs `cargo-deny` installed in WSL (`cargo install --locked cargo-deny`); its advisories check fetches the RustSec database. When a pin in `Cargo.toml` changes, also update `reports/Dependency unsafe record.md`.
+The loop is a gate, not a habit. Run the eight commands exactly as written: plain `cargo test` and the lenient-numbers pair both run, and neither stands in for the other. Issue `git commit` only in a turn after all eight results are back and green, never in the same batch as the loop. A commit that touches no Rust still needs the loop if Rust changed since its last full pass. An edit made through Bash skips the PostToolUse `cargo check` hook; the project's Stop hook re-checks any changed `.rs` file before the turn ends.
 
 ## 3. Strict Rust & Clippy Coding Rules (NEVER Violate)
 
