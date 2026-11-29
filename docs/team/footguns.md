@@ -1,0 +1,54 @@
+# Footguns, with evidence
+
+Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed itself, and what to do about it. Add a new one when something bites twice, or once badly.
+
+## FG-1: the WSL2 VM disappears
+- **What happens.** Windows pauses or shuts the VM down without warning: the host sleeps, an update installs, memory runs short. `/tmp` is wiped on reboot, and the session scratchpad (`/tmp/claude-1000/...`) goes with it.
+- **How it showed.** A latency block had gaps in its 10 Hz cgroup samples, and `journalctl -b -1` showed `hv_utils: TimeSync` and "Clock change detected" at the moment a run collapsed (2026-11-24).
+- **What to do.** Anything worth keeping goes under `reports/gate1-logs/` (gitignored) or into the repo. When a long run dies, check `journalctl -b -1` before blaming the code.
+
+## FG-2: watching a G4 block changes it
+- **What happens.** Analysis scripts (sample.py, timeline.py) running in `/non-systemd` during a block take CPU and disk away from the PEP.
+- **How it showed.** Instrumented and quiet blocks differed: 9 of 10 against 6 of 10 runs met G4 on 2026-11-27.
+- **What to do.** Run the diagnostics in a separate block, which is never the official one.
+
+## FG-3: the broker's boot second
+- **What happens.** The replay cache refuses every proof with `iat <= boot_second` (`src/tokens.rs:1324-1326`). That is deliberate: it stops a proof from just before a restart being replayed after it.
+- **What to do.** Wait 1.1 s after the broker starts before sending real traffic. Nine call sites do this today (R-15 asks for one helper).
+
+## FG-4: drift polls and broker downtime
+- **What happens.** Each server is polled every `drift_poll_ms` (5,000 by default), ±20% (`src/main.rs:628-644`). A poll that fails suspends the server until the next poll that succeeds (`src/main.rs:692`). Calls to a suspended server are denied (`src/engine.rs:1756`).
+- **How it showed.** The G3 boot-second probe failed in CI on 2026-11-22 and 2026-11-29: a poll fell inside the broker's restart window (`9467f16`).
+- **What to do.** Restart the broker right after a poll of the server you need (`compose/kit.py` `next_poll`).
+
+## FG-5: `docker compose up` is slow
+- **What happens.** From the poll to the broker's boot took about 4 s with `compose up`. `docker start` on the existing container takes well under a second.
+- **What to do.** Use `docker start` when the timing matters, and `compose up --wait` only to wait for health.
+
+## FG-6: `pgrep -f` finds itself
+- **What happens.** `until ... ! pgrep -f 'kit.py --only G3'` never exits, because the loop's own command line contains the pattern.
+- **What to do.** Wait on an explicit PID, or on a marker file the job writes when it finishes.
+
+## FG-7: substring checks for secrets
+- **What happens.** `"eyJ" in log` matches random base64url about once per 262,144 characters. With about 700 random characters per e2e decision log, that is roughly 1 in 200 runs (seen once, 2026-11-29).
+- **What to do.** Match the credential's structure: a JWS is `eyJ`, then base64url, then a dot. The check lives in two places, `tests/e2e.rs` `jws_at` and `compose/check.py` `JWS`; change them together (P-9).
+
+## FG-8: the G4 report forgets
+- **What happens.** `compose/latency.py` rewrites `reports/Gate1 latency report.md` on every block. Its history section is a string in the script (`EARLIER_RUNS`).
+- **What to do.** Until the ledger in R-04's fix exists, add each official block to that string, failed blocks included, in the same commit.
+
+## FG-9: journal holes
+- **What happens.** Before the R-01 fix, boot truncated at the first NUL, erasing the records after a hole (proven by probe A). Now boot copies a journal with a hole to `journal.jsonl.hole-N`, fsynced, and leaves the unsynced marker, so no episode starts until `resume`. Only the records before the hole replay.
+- **What to do.** Read the `.hole-N` copy and check it against the broker's log before you send `resume`. Never delete a copy, and never hand-edit the journal.
+
+## FG-10: CLAUDE.md is CRLF
+- **What to do.** Edit it with Python using `newline=""`, or another CRLF-aware tool. A plain `sed` or heredoc rewrite mixes line endings.
+
+## FG-11: stale binaries from cargo's mtimes
+- **What happens.** Docker's COPY keeps mtimes, and cargo's cached target trusts them, so a tree that is older than the cache ships the old binary.
+- **How it showed.** A sabotaged build's PEP turned up in the next images built from the clean tree.
+- **What to do.** The Dockerfile `touch`es the sources before building (`Dockerfile`, build stage). After any sabotage or probe build, confirm with `strings` on the binary.
+
+## FG-12: one uid for everything
+- **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it.
+- **What to do.** Never set the flag in Compose or production, and never copy a test config there.

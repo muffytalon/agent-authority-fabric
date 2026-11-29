@@ -147,9 +147,20 @@ fn run(path: &Path) -> Result<(), String> {
     // 1. The config, and the host's authority.
     let config = load_config(path)?;
     check_fd_budget(&config)?;
-    if config.agent.uid == config.operator.uid {
-        // Tests run this way. In production it makes the control socket's peer check empty.
-        log("pep-sidecar: warning: the agent and the operator share a uid");
+    // An agent with the PEP's uid could read the journal and the keys; `config::load` already
+    // refused one with the operator's or the broker's uid. Only a test config, which runs every
+    // component as one user, may allow either.
+    if config.test_shared_uids {
+        log(
+            "pep-sidecar: warning: test_shared_uids is set, so the agent may share a uid with the \
+             operator, the broker or the PEP; never use this outside tests",
+        );
+    } else if config.agent.uid == nix::unistd::geteuid().as_raw() {
+        return Err(
+            "the agent's uid is the PEP's own; only a test config may allow that \
+             (test_shared_uids)"
+                .to_owned(),
+        );
     }
     let host = Arc::new(
         HostAuthority::claim()
@@ -159,6 +170,14 @@ fn run(path: &Path) -> Result<(), String> {
     // 2. The journal.
     let (journal, records) = Journal::open(&config.journal.path, &config.journal.lock)
         .map_err(|error| format!("journal: {error}"))?;
+    let hole = journal.hole().map(Path::to_path_buf);
+    if let Some(kept) = &hole {
+        log(&format!(
+            "pep-sidecar: the journal had a hole: a page never reached the disk while a later one \
+             did, so only the records before it replay; the file as found is kept at {}",
+            kept.display()
+        ));
+    }
     let replayed = replay(&records).map_err(|error| format!("journal: {error}"))?;
     log(&format!(
         "pep-sidecar: journal replayed: {} records, {} unresolved entities",
@@ -293,6 +312,10 @@ fn run(path: &Path) -> Result<(), String> {
         (Some(previous), _) => Some((
             format!("the run on kernel {previous} ended without a clean stop"),
             previous,
+        )),
+        (None, true) if hole.is_some() => Some((
+            "boot found a hole in the journal".to_owned(),
+            "hole".to_owned(),
         )),
         (None, true) => Some((
             "a journal fsync failed in an earlier run".to_owned(),

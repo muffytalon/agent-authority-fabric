@@ -307,7 +307,7 @@ impl World {
         fs::write(
             self.path("pep.json"),
             format!(
-                r#"{{"agent":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"operator":{{"uid":{uid},"gid":{gid},"socket":"{}"}},
+                r#"{{"test_shared_uids":true,"agent":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"operator":{{"uid":{uid},"gid":{gid},"socket":"{}"}},
                 "broker":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"pep":{{"spiffe_id":"spiffe://corp.example/pep","pubkey_dir":"{}"}},
                 "lockfile":{{"path":"{}","min_accepted_epoch":7,{}}},
                 "journal":{{"path":"{}","lock":"{}"}},"log":{{"path":"{}","max_bytes":{}}},

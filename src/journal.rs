@@ -13,7 +13,10 @@
 //!
 //! At boot, [`Journal::open`] takes the lock, truncates a torn tail (bytes after the last
 //! newline: an append whose write never completed, so its call was never forwarded), fsyncs,
-//! and parses every other line, any of which, if malformed, stops the PEP. [`replay`] then
+//! and parses every other line, any of which, if malformed, stops the PEP. A hole is not a torn
+//! tail: a NUL with more data after it means a page never reached the disk while a later one
+//! did, so boot first keeps the file as it found it ([`Journal::hole`]) and leaves the
+//! [`unsynced_marker`], which holds every start until the operator's `resume`. [`replay`] then
 //! rebuilds each intent's [`Ledger`], the PEP-wide set of entities with an unresolved payment,
 //! the quarantines and the taint.
 //!
@@ -763,8 +766,10 @@ pub struct Journal {
     end: u64,
     /// How far the zero-filled space runs.
     capacity: u64,
-    /// The marker a failed fsync behind leaves ([`unsynced_marker`]).
+    /// The marker a failed fsync behind, or a hole found at boot, leaves ([`unsynced_marker`]).
     marker: PathBuf,
+    /// The copy boot kept of a journal with a hole ([`Journal::hole`]).
+    hole: Option<PathBuf>,
     /// Whether a syncer fsyncs behind, so growing need not fsync on the writer's path.
     synced_behind: bool,
     _lock: File,
@@ -786,12 +791,28 @@ impl Journal {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         // The log ends at the first NUL, which no record holds: past it is preallocated space,
-        // or what is left of writes no fsync ever covered. Their calls never went on, unless
-        // the kernel went before the fsync behind them, which `unclean_stop` catches.
+        // or what is left of writes no fsync ever covered.
         let used = bytes
             .iter()
             .position(|&byte| byte == 0)
             .unwrap_or(bytes.len());
+        // Anything but zeros after that NUL is a hole: a page in the middle never reached the
+        // disk while a later one did, which writing ahead of the fsync allows (R1). The later
+        // records may be of calls that went on, so the file as found is kept, and the marker
+        // holds every start until the operator's `resume`, before anything is truncated.
+        let marker = unsynced_marker(path);
+        let hole = if bytes
+            .get(used..)
+            .unwrap_or_default()
+            .iter()
+            .any(|&byte| byte != 0)
+        {
+            let kept = keep_aside(path, &bytes)?;
+            make_marker(&marker)?;
+            Some(kept)
+        } else {
+            None
+        };
         let complete = match bytes
             .get(..used)
             .unwrap_or_default()
@@ -827,13 +848,68 @@ impl Journal {
                 file,
                 end,
                 capacity,
-                marker: unsynced_marker(path),
+                marker,
+                hole,
                 synced_behind: false,
                 _lock: lock,
             },
             records,
         ))
     }
+
+    /// Where boot kept the journal as it found it, if the journal had a hole: a NUL with more
+    /// data after it, so the records past the NUL may be of calls that went on. Boot replays
+    /// only the records before the hole, and leaves the [`unsynced_marker`], so no episode
+    /// starts until the operator has read the copy and sent `resume`.
+    #[must_use]
+    pub fn hole(&self) -> Option<&Path> {
+        self.hole.as_deref()
+    }
+}
+
+/// How many `.hole-N` names [`keep_aside`] tries before it gives up.
+const MAX_HOLE_COPIES: u32 = 1000;
+
+/// Keeps `bytes`, the journal at `path` as boot found it, at `<journal>.hole-N`, the first `N`
+/// not taken: owner-only, never through a symlink, and durable with its directory entry
+/// before boot truncates anything.
+///
+/// # Errors
+///
+/// The error of creating, writing or syncing the copy, or of finding no free name. Boot then
+/// stops with the journal as it was (fail closed).
+fn keep_aside(path: &Path, bytes: &[u8]) -> Result<PathBuf, JournalError> {
+    for number in 1..=MAX_HOLE_COPIES {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".hole-{number}"));
+        let copy = PathBuf::from(name);
+        let created = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(JOURNAL_MODE)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&copy);
+        let mut file = match created {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        sync_directory(&copy)?;
+        return Ok(copy);
+    }
+    Err(io::Error::other("no free name for a copy of the journal").into())
+}
+
+/// Fsyncs the directory that holds `path`, so a file just created or removed there stays so
+/// across a crash.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(directory)?.sync_all()
 }
 
 /// Zero-fills `bytes` of the file from `from`, durably, and returns where that ends. An fsync of
@@ -866,17 +942,28 @@ pub fn unsynced_marker(path: &Path) -> PathBuf {
 /// Leaves the marker, durably if the disk still allows it. Best effort: the failure it marks is
 /// the disk's, so it may fail too, which the log line already reports.
 fn mark_unsynced(marker: &Path) {
-    let made = OpenOptions::new()
+    drop(make_marker(marker));
+}
+
+/// Leaves the marker durably: the file, owner-only and never through a symlink, and its
+/// directory entry are fsynced. A marker that is already there is kept as it is.
+///
+/// # Errors
+///
+/// The error of creating the marker or of syncing it or its directory.
+fn make_marker(marker: &Path) -> io::Result<()> {
+    let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(JOURNAL_MODE)
         .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(marker)
-        .and_then(|file| file.sync_all());
-    let parent = marker.parent().map(File::open);
-    if let (Ok(()), Some(Ok(directory))) = (made, parent) {
-        drop(directory.sync_all());
+        .open(marker);
+    match created {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
+    sync_directory(marker)
 }
 
 /// An fsync of everything written so far, run by the syncer thread.
@@ -2021,20 +2108,72 @@ mod tests {
     fn a_tear_in_the_zero_filled_space_is_a_torn_tail() {
         let complete = reserve(EID, 1, "pay", "INV-1", 1).to_line().unwrap();
         let later = reserve(EID, 2, "pay", "INV-2", 1).to_line().unwrap();
-        for (name, tail) in [
-            ("half a line, then zeros", [&later[..20], &[0; 64]].concat()),
-            (
-                "a hole, then a line no fsync covered",
-                [&[0u8; 64], later.as_slice()].concat(),
-            ),
-        ] {
-            let dir = TempDir::new();
-            drop(dir.open().unwrap());
-            fs::write(dir.journal(), [complete.as_slice(), &tail].concat()).unwrap();
-            let (_, records) = dir.open().unwrap();
-            assert_eq!(records, [reserve(EID, 1, "pay", "INV-1", 1)], "{name}");
-            assert_eq!(journal_text(&dir), complete, "{name}");
+        let dir = TempDir::new();
+        drop(dir.open().unwrap());
+        // Half a line, then only zeros: an append whose write never completed.
+        fs::write(
+            dir.journal(),
+            [complete.as_slice(), &later[..20], &[0; 64]].concat(),
+        )
+        .unwrap();
+        let (journal, records) = dir.open().unwrap();
+        assert_eq!(records, [reserve(EID, 1, "pay", "INV-1", 1)]);
+        assert_eq!(journal_text(&dir), complete);
+        // A torn tail keeps nothing aside and holds nothing.
+        assert_eq!(journal.hole(), None);
+        assert!(!unsynced_marker(&dir.journal()).exists());
+    }
+
+    #[test]
+    fn a_hole_is_kept_aside_and_holds_episodes_until_resume() {
+        // A page that never reached the disk reads as zeros, and a later one that did follows
+        // it: under R1 (c) its `forwarded` record may be of a payment that went on.
+        let first = reserve(EID, 1, "pay", "INV-1", 1000).to_line().unwrap();
+        let lost = reserve(EID, 2, "pay", "INV-2", 2000).to_line().unwrap();
+        let later = forwarded(EID, 2).to_line().unwrap();
+        let found = [first.as_slice(), &vec![0u8; lost.len()], later.as_slice()].concat();
+        let dir = TempDir::new();
+        drop(dir.open().unwrap());
+        fs::write(dir.journal(), &found).unwrap();
+        let (journal, records) = dir.open().unwrap();
+        // Only what precedes the hole replays, so the operator must look before `resume`.
+        assert_eq!(records, [reserve(EID, 1, "pay", "INV-1", 1000)]);
+        let kept = journal.hole().unwrap().to_path_buf();
+        assert_eq!(kept, dir.path.join("journal.jsonl.hole-1"));
+        assert_eq!(fs::read(&kept).unwrap(), found);
+        let mode = fs::metadata(&kept).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "the copy is owner-only: {mode:o}");
+        assert!(unsynced_marker(&dir.journal()).exists());
+        drop(journal);
+        // The live journal is whole again, so the next boot finds no new hole.
+        assert_eq!(journal_text(&dir), first);
+        let (journal, _) = dir.open().unwrap();
+        assert_eq!(journal.hole(), None);
+        drop(journal);
+        // A second hole on a later boot gets its own copy, and the first is never touched.
+        fs::write(dir.journal(), &found).unwrap();
+        let (journal, _) = dir.open().unwrap();
+        assert_eq!(
+            journal.hole(),
+            Some(dir.path.join("journal.jsonl.hole-2").as_path())
+        );
+        assert_eq!(fs::read(&kept).unwrap(), found);
+    }
+
+    #[test]
+    fn a_hole_that_cannot_be_kept_stops_boot_with_the_journal_untouched() {
+        let first = reserve(EID, 1, "pay", "INV-1", 1000).to_line().unwrap();
+        let later = forwarded(EID, 1).to_line().unwrap();
+        let found = [first.as_slice(), &[0u8; 32], later.as_slice()].concat();
+        let dir = TempDir::new();
+        drop(dir.open().unwrap());
+        fs::write(dir.journal(), &found).unwrap();
+        // Every copy name is taken, by a directory, which a copy cannot replace.
+        for number in 1..=MAX_HOLE_COPIES {
+            fs::create_dir(dir.path.join(format!("journal.jsonl.hole-{number}"))).unwrap();
         }
+        assert!(matches!(dir.open(), Err(JournalError::Io(_))));
+        assert_eq!(fs::read(dir.journal()).unwrap(), found);
     }
 
     #[test]

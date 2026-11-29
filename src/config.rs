@@ -376,6 +376,11 @@ pub struct Config {
     pub operator: Peer,
     /// The broker, on the broker socket (RV3 F7).
     pub broker: Peer,
+    /// Whether the agent may share a uid with the operator, the broker or the PEP: only a
+    /// test config, which runs every component as one user, sets it. Without it, such a config
+    /// is refused, because the control socket's and the broker's peer checks would admit the
+    /// agent (F-13).
+    pub test_shared_uids: bool,
     /// The PEP's identity and key directory.
     pub pep: PepSection,
     /// The lockfile's signers and rollback floor.
@@ -406,6 +411,13 @@ pub fn load(bytes: &[u8], read: &dyn Fn(&Path) -> Option<Vec<u8>>) -> Result<Con
     let agent = peer(fields.object("agent")?)?;
     let operator = peer(fields.object("operator")?)?;
     let broker = peer(fields.object("broker")?)?;
+    let test_shared_uids = match fields.optional("test_shared_uids") {
+        Some(_) => fields.bool("test_shared_uids")?,
+        None => false,
+    };
+    if !test_shared_uids {
+        check_agent_uid(&agent, &operator, &broker, &fields.path_of("agent"))?;
+    }
     let pep = pep_section(fields.object("pep")?)?;
     let lockfile_section = lockfile_section(fields.object("lockfile")?)?;
     let journal = journal_section(fields.object("journal")?)?;
@@ -420,6 +432,7 @@ pub fn load(bytes: &[u8], read: &dyn Fn(&Path) -> Option<Vec<u8>>) -> Result<Con
         agent,
         operator,
         broker,
+        test_shared_uids,
         pep,
         lockfile: lockfile_section,
         journal,
@@ -460,6 +473,31 @@ pub fn scan_settings(bytes: &[u8]) -> Result<ScanSettings, LoadError> {
         broker,
         drift_poll_deadline_ms: limits.drift_poll_deadline_ms,
     })
+}
+
+/// Refuses an agent that shares its uid with the operator or the broker: the control socket's
+/// peer check would admit it, so it could approve its own step-ups, record trusted inputs and
+/// end episodes, and the PEP would take it for the broker (F-13). `path` is the agent's.
+fn check_agent_uid(
+    agent: &Peer,
+    operator: &Peer,
+    broker: &Peer,
+    path: &str,
+) -> Result<(), LoadError> {
+    let at = join(path, "uid");
+    if agent.uid == operator.uid {
+        return Err(LoadError::at(
+            &at,
+            Problem::Invalid("the operator has this uid too (only test_shared_uids allows it)"),
+        ));
+    }
+    if agent.uid == broker.uid {
+        return Err(LoadError::at(
+            &at,
+            Problem::Invalid("the broker has this uid too (only test_shared_uids allows it)"),
+        ));
+    }
+    Ok(())
 }
 
 fn peer(mut fields: Fields<'_>) -> Result<Peer, LoadError> {
@@ -1078,9 +1116,58 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_never_shares_a_uid_with_the_operator_or_the_broker() {
+        // With the operator's uid the agent would pass the control socket's peer check, and
+        // with the broker's the PEP would take it for the broker (F-13).
+        let operator_uid = r#""operator": {"uid": 20004"#;
+        let shared_with_operator = r#""operator": {"uid": 20001"#;
+        assert_eq!(
+            error(false, operator_uid, shared_with_operator),
+            invalid(
+                "agent.uid",
+                "the operator has this uid too (only test_shared_uids allows it)"
+            )
+        );
+        assert_eq!(
+            error(
+                false,
+                r#""broker": {"uid": 20003"#,
+                r#""broker": {"uid": 20001"#
+            ),
+            invalid(
+                "agent.uid",
+                "the broker has this uid too (only test_shared_uids allows it)"
+            )
+        );
+        // A shared gid is not a shared identity: every peer check needs the uid too.
+        let gid_only = edit(
+            &config_with(PINS),
+            r#""operator": {"uid": 20004, "gid": 20004"#,
+            r#""operator": {"uid": 20004, "gid": 20001"#,
+        );
+        assert!(!load_str(&gid_only).unwrap().test_shared_uids);
+        // Only a config that says so, with a boolean, may share them.
+        let shared = edit(&config_with(PINS), operator_uid, shared_with_operator);
+        let flagged = |value: &str| {
+            edit(
+                &shared,
+                r#""agent": {"#,
+                &format!(r#""test_shared_uids": {value}, "agent": {{"#),
+            )
+        };
+        assert!(load_str(&flagged("true")).unwrap().test_shared_uids);
+        assert_eq!(load_str(&flagged("false")).unwrap_err().path, "agent.uid");
+        assert_eq!(
+            load_str(&flagged(r#""yes""#)).unwrap_err().problem,
+            Problem::Type("a boolean")
+        );
+    }
+
+    #[test]
     fn the_fixture_loads() {
         let config = load_str(&config_with(PINS)).unwrap();
         assert_eq!(config.agent.uid, 20001);
+        assert!(!config.test_shared_uids);
         assert_eq!(
             config.operator.socket,
             PathBuf::from("/run/pep-control/control.sock")

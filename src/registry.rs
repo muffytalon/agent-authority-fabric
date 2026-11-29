@@ -205,16 +205,22 @@ impl Registry {
         }
     }
 
-    /// `resume` (R1): removes the failed-fsync marker, if any, journals the operator's resume,
-    /// fsynced, then lets episodes start. Does nothing if nothing is held.
+    /// `resume` (R1): journals the operator's resume, fsynced, then removes the marker a failed
+    /// fsync or a journal hole left, if any, then lets episodes start. Does nothing if nothing is
+    /// held. The record comes first, so no failure can leave a run with neither: a marker that
+    /// outlives its `resumed` record holds the next boot too (fail closed).
     ///
     /// # Errors
     ///
-    /// Returns [`ControlError::Unavailable`] if the marker cannot be removed or the journal
-    /// refuses the record; the hold stays.
+    /// Returns [`ControlError::Unavailable`] if the journal refuses the record or the marker
+    /// cannot be removed; the hold stays, and the marker with it.
     pub fn resume(&self, _host: &HostAuthority) -> Result<(), ControlError> {
         let mut inner = self.lock()?;
         if let Some((previous, marker)) = inner.unclean.clone() {
+            self.services
+                .journal
+                .commit(&[Record::Resumed { previous }])
+                .map_err(|_| ControlError::Unavailable)?;
             if let Some(marker) = marker {
                 match std::fs::remove_file(&marker) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -223,10 +229,6 @@ impl Registry {
                     _ => {}
                 }
             }
-            self.services
-                .journal
-                .commit(&[Record::Resumed { previous }])
-                .map_err(|_| ControlError::Unavailable)?;
             inner.unclean = None;
         }
         Ok(())
@@ -587,6 +589,8 @@ mod tests {
     struct Fixture {
         registry: Arc<Registry>,
         dir: PathBuf,
+        /// The registry's journal, for tests that make it refuse.
+        journal: crate::journal::JournalHandle,
     }
 
     impl Drop for Fixture {
@@ -622,6 +626,7 @@ mod tests {
         let (journal, _) =
             Journal::open(&dir.join("journal.jsonl"), &dir.join("journal.lock")).unwrap();
         let (handle, _writer) = spawn_writer(journal).unwrap();
+        let journal = handle.clone();
         let value = jcs::parse_with(PINS.as_bytes(), &ParseOptions::definition())
             .unwrap()
             .value;
@@ -689,7 +694,11 @@ mod tests {
             shared,
             services,
         );
-        Fixture { registry, dir }
+        Fixture {
+            registry,
+            dir,
+            journal,
+        }
     }
 
     fn host() -> HostAuthority {
@@ -751,6 +760,26 @@ mod tests {
             lines,
             [r#"{"previous":"0c7a3f6e-1b2d-4e5f-8a9b-0c1d2e3f4a5b","type":"resumed"}"#]
         );
+    }
+
+    #[test]
+    fn a_resume_the_journal_refuses_keeps_the_marker_and_the_hold() {
+        let fixture = fixture(2, 10, 1800);
+        let registry = &fixture.registry;
+        let marker = fixture.dir.join("journal.jsonl.unsynced");
+        std::fs::write(&marker, b"").unwrap();
+        registry.hold_until_resumed("unsynced".to_owned(), Some(marker.clone()));
+        // The journal now refuses every append, as it does after a failed fsync.
+        fixture
+            .journal
+            .close(&Record::Stopped {
+                boot_id: "00000000-0000-4000-8000-000000000000".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(registry.resume(&host()), Err(ControlError::Unavailable));
+        // With no `resumed` record, the marker must survive to hold the next boot.
+        assert!(marker.exists());
+        assert_eq!(registry.start(&host(), "a"), Err(ControlError::NeedsResume));
     }
 
     #[test]

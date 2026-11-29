@@ -1026,6 +1026,7 @@ The order follows RV2: p256, peer identity and the lock file come before the bin
 
 | Section | Fields |
 |---|---|
+| (top level) | `test_shared_uids` (optional, tests only: lets the agent share a uid with the operator, the broker or the PEP, which is otherwise refused; added 2026-11-29, review R-03) |
 | `agent` | `uid`, `gid`, `socket` |
 | `operator` | `uid`, `gid`, `socket` (RV3 F7) |
 | `broker` | `uid`, `gid`, `socket` (RV3 F7) |
@@ -1633,6 +1634,10 @@ networks:
     - The e2e and Compose checks that no token reaches the decision log matched a bare `eyJ`, which a random `jti` or F-07 key holds by chance. They now match a JWS, `eyJ` and then a dot.
     - G3's boot-second class needs a read to reach the broker within its boot second, and it failed twice in CI (2026-11-22 and 2026-11-29). A fixed 2 s burst ended before a slow runner's broker was back, and a drift poll that fell while the broker was down suspended `a` past that second. Now the reads run until the broker is healthy, the restart is a `docker start` just after a poll of `a`, a missed second restarts it again (up to 4 times), and only the proofs the broker refused are replayed, each of which must be refused by the cutoff again.
     - The new probe was checked against a 7 s and a 2.5 s delayed start (the first missed and the restart landed) and against a broker with its cutoff removed: the probe fails, where the old one passed by replaying proofs the broker had accepted.
+  - **Adversarial review (2026-11-29, `reports/Week2 adversarial review.md`), first fixes.**
+    - R-01: under R1 (c) a crash could leave a hole (a NUL with records after it), and boot erased those records. Boot now copies such a file to `<journal>.hole-N`, fsynced, and leaves the unsynced marker, so the operator reads it before `resume`.
+    - R-02: `resume` removed the marker before journaling its record, so a refused record left the hold only in memory. The record now comes first.
+    - R-03: a config in which the agent shares a uid with the operator or the broker only drew a warning. It is now refused, as is an agent with the PEP's own uid, unless the config sets `test_shared_uids`, which only the test worlds do.
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**

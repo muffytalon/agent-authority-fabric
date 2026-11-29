@@ -1,0 +1,176 @@
+# Week 2 adversarial review
+
+**Tree:** PR #1, `week2/step7-engine` at `9467f16` (69 commits, 124 files over `main` at `8d24598`). The Windows clone at `/mnt/c/.../agent-authority-fabric` is on `main` and holds none of the Week 2 build, so it was not the review target.
+**Date:** 2026-11-29.
+**Stance:** a skeptical CTO who assumes every green check is lying until shown otherwise. The code I wrote in earlier sessions (R1 (c), the pools, `warm_threads`, the JWS check and the G3 boot-second probe) gets no discount.
+**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree (the "Fixed" section below). The other findings are open.
+**Method:** five rounds, one lens each. PR #1 has the largest possible blast radius (all of Week 2), so it gets every round ([docs/team/review-protocol.md](../docs/team/review-protocol.md)). Two findings were proven with new tests in a scratch copy of the tree (Appendix A); the rest cite the code.
+
+## Verdict
+
+1. **No bypass found.** I found no way for a compromised agent to bypass the PEP or move money outside its intent while the system runs normally. Round 1 lists 13 attacks I tried and the line where each dies.
+2. **R1 (c) has two real durability holes**, both in my own code:
+   - Boot erases journal records that sit after a hole (R-01, proven).
+   - A failed `resume` has already deleted its marker (R-02, proven).
+3. **One config switch fails open.** A config where the agent and the operator share a uid only logs a warning, and then the agent passes the control socket's peer check (R-03).
+4. **The Gate 1 evidence claims more than it shows.** This is not cheating in the defences; the defences hold. It is cheating in the evidence, three ways:
+   - The G4 report hides every failed official block after 2026-11-06 (R-04).
+   - Only 30 of the 63 attacks have ever been seen to fail (R-05).
+   - G3's 1,012 replays are padded with exact repeats (R-11).
+5. **The code is careful, but over-annotated and copy-pasted** in the places Round 5 lists.
+
+## Findings
+
+Severity: **S1** is a bypass or money outside the intent; **S2** loses money-relevant state, breaks a security property under a plausible fault, or misstates gate evidence; **S3** is a narrower failure or a fail-open fallback; **S4** is a quality issue.
+
+| ID | Sev | Lens | Where | What is wrong | Evidence |
+|---|---|---|---|---|---|
+| R-01 | S2 | durability | `src/journal.rs:791-806` | `Journal::open` truncates at the first NUL and zero-fills the rest, unconditionally and before `unclean_stop` runs (`src/main.rs:160-172`). Under R1 (c) a crash can persist a later page and lose an earlier one, so records of calls that *did* go on are erased at boot: `forwarded`, `ratchet`, `taint` and `quarantine` records. The operator is then told to "check payments against the broker's log", with the PEP's own evidence already gone. | Probe A: the `forwarded` record after a hole is gone from disk. |
+| R-02 | S3 | durability | `src/registry.rs:215-233` | `resume` deletes the failed-fsync marker *before* committing `Resumed`. If the commit fails, the hold survives only in memory, and a restart on the same kernel holds nothing. | Probe B: `Err(Unavailable)`, and the marker is already deleted. |
+| R-03 | S2 | control plane | `src/main.rs:150-153` | A config with `agent.uid == operator.uid` only logs a warning. The control socket's peer check then admits the agent, which can approve its own step-ups, record "trusted" inputs, end episodes and `resume`. F-13's boundary rests on a uid that the config can erase. | Reading. The e2e worlds rely on this (`tests/e2e.rs` runs everything as one uid). |
+| R-04 | S2 | evidence | `compose/latency.py:54` (`EARLIER_RUNS`), `reports/Gate1 latency report.md` "Earlier runs", `reports/Gate1 results.md:26`, `compose/gate1.py:24-26` | The G4 report's history is a hand-kept string covering only 2026-11-06. It leaves out the official blocks of 2026-11-09 (2 of 10 met), 2026-11-22 (G4 not met), 2026-11-24 (4 of 10) and 2026-11-27 (6 of 10). `results.md` and `gate1.py`'s docstring both say the report "gives every run"; it gives every run of the latest block. The R-04 ledger work in the other session counts 11 official blocks with 71 of 110 runs meeting G4; two blocks were never committed at all: 2026-11-12 (4 of 10, the Gate 1 run on `897e18c`) and 2026-11-22/23 (0 of 5, `552c75f` measured against the R1 (c) prototype). | `git log -- "reports/Gate1 latency report.md"`; `git show a1c8cc7`. |
+| R-05 | S2 | evidence | `compose/sabotage.py` (`GROUPS = ("C-ENG", "C-OUT")`) | 30 of the 63 attacks have been seen to fail with their defence removed. The other 33 (C-CRED, C-CTL, C-EPI, C-FWD, C-LOCK, C-NET, C-PROC, C-RES) never have, and G1's "63 of 63 held" counts them anyway. | `grep -o '@attack("[A-Z-]*"' compose/kit.py \| sort \| uniq -c` |
+| R-06 | S3 | invariant | CLAUDE.md F-10; commit `90559cd` | R1 (c) moved the `forwarded` and `taint` fsync to after the forward, to pass G4. The owner approved it, but the safety net is a boot-id hold plus an operator `resume`, with no reconcile tool and with R-01 erasing what the operator needs. It must be documented as a trade-off with a residual risk, not as a fix. | History; R-01. |
+| R-07 | S3 | availability | `src/serve.rs:163` (`EVICT_GRACE = 5 ms`), `src/serve.rs:330-354` | When the pool is full, a connection that has not been admitted within 5 ms is evicted. A 1 ms sleep on this machine wakes up to 26 ms late in the committed G4 block, and 63 ms late in the `f2e05fd` block, so one flooding agent gets other episodes' honest connections evicted. | Reading; worst-sleep columns in `reports/Gate1 latency report.md`; WEEK2_PLAN §4, Step 11. |
+| R-08 | S3 | audit | `compose.yaml` volume `pep-log` (tmpfs) | The decision log, which is the oracle's proof of every `allow`, lives on tmpfs and dies with the VM. | `compose.yaml` |
+| R-11 | S3 | evidence | `compose/kit.py:58` (`PER_CLASS = 46`), `:1548-1603` | G3's token half is 10 classes × 46 attempts built from about 12 distinct tokens, because `rotate([x])` repeats one token 46 times. "From another peer" counts 46 connections that are closed at the door before any token is read. `PER_CLASS` is derived from the target ("22 classes … so at least 1,012"). Repeating a deterministic rejection adds nothing. | Reading. |
+| R-12 | S4 | config | `src/main.rs:212-227`, `src/config.rs:731` | `check_invoice_spellings` covers the live config only. Claims restored from the journal are keyed by their exact old spelling, so respelling an invoice id between boots reopens a paid invoice. | Reading. |
+| R-09 | S4 | types | `src/engine.rs:868` | `schema: Option<ArgSchema>`. The loader always sets `Some` (`src/lockfile.rs:694`), but the engine silently skips L1 on `None`. Make it non-optional. | Reading. |
+| R-10 | S4 | fail-open | `src/stubs/broker.rs:842` | `without_reserved` falls back to the *unstripped* object if `from_entries` fails. That can't happen today; it would be fail-open if it ever did. | Reading. |
+| R-13 | S4 | API | `src/decision_log.rs:169` | `DecisionLog::disabled()`, a log that records nothing, is public production API. Gate it behind `cfg(test)` or a test-support module. | Reading. |
+| R-14 | S4 | duplication | `src/main.rs:564-602` vs `:657-695` | The poll-outcome `match` is written twice, with opposite orders (journal then quarantine, against quarantine then journal) and the reason only in comments. The `next_id` ULID closure appears three times in that file. | Reading. |
+| R-15 | S4 | pattern | 55 `format!(r#"{{` sites under `src/` | JSON built by hand with `format!` and byte pushing in `mcp.rs`, `stubs/broker.rs` and elsewhere. Every site has to be correct about escaping forever. Use one builder. | `grep -rn 'format!(r#"{{' src` |
+
+## Round 1: the agent-facing surface (a compromised agent)
+
+Each row is an attack I tried and the place it dies. Everything here held.
+
+| # | Attack | Where it dies |
+|---|---|---|
+| 1 | Request smuggling: duplicate MCP headers, `Transfer-Encoding`, two `Content-Length`s, bare LF, obs-fold, non-ASCII | `src/http.rs:31-38` (single copies only), `:545-600` |
+| 2 | An Episode Token in the `Pep-Episode` header that differs from `_meta`; a header-only token on `tools/call` | `src/mcp.rs:273-277`, `:124-137` |
+| 3 | A token re-encoded (padding, standard alphabet, trailing bits, high-S) | `src/registry.rs:437-476`: admitted by the digest of its exact bytes |
+| 4 | Forging a reserved `_meta` member (`call-proof`, `outcome`) | `src/engine.rs:2948-2959`, `:2989`; only PEP-built bytes go upstream (`src/forward.rs:171`) |
+| 5 | Undeclared arguments, nested ones included | `src/engine.rs:2783` (`only_declared`); strict schema `src/lockfile.rs:657` |
+| 6 | An amount that is not bound to a trusted witness, or one taken from an invoice the agent wrote | `src/engine.rs:3078-3083` (equality), `:3332-3341` (integrity), `:3492` (location taint) |
+| 7 | One lookup funding two payments | `src/engine.rs:3006-3011` |
+| 8 | Paying one invoice from two intents, case variants included | `EntityClaims` (`src/engine.rs:1489`), `check_invoice_spellings` (`src/config.rs:731`) |
+| 9 | A tool spoofing the payment outcome through its own `_meta` | The broker builds the outcome (`src/stubs/broker.rs:887-932`); a duplicate key makes `from_entries` refuse (`src/jcs.rs:316-325`), so the outcome becomes `unknown` and stays counted |
+| 10 | Disconnecting after the forward to free the reservation | Only `waiting` calls are released (`src/actor.rs:443-449`); `release_unforwarded` refuses a `Forwarded` reservation (`src/engine.rs:2392-2398`) |
+| 11 | Swapping a payment under a pending step-up | The approval must match eid, rid, `action_digest` and amount (`src/actor.rs:905-929`); the re-check still runs after approval (`:941`) |
+| 12 | Laundering confidential notes through `search_notes` | That tool's output is pinned `secret` / `untrusted_agent_write` (`config/lockfile/pins.json`), so reading it ratchets the context |
+| 13 | Learning a confidential value one bit at a time from denials | Every denial ratchets (`src/engine.rs:2346-2355`), durably before the reply (`src/actor.rs:787-810`) |
+
+**Content taint only catches verbatim copies.** It indexes digests of whole values (`src/engine.rs:588-608`). Strings under 16 bytes, numbers and booleans are never indexed, and an agent that encodes, reverses or splits a secret changes every digest. The real guarantees are location taint and the context ratchet. Don't let anyone sell content taint as more than a speed bump, and keep pinning untyped readers such as `search_notes` as `secret`.
+
+## Round 2: durability, concurrency and crashes
+
+- **R-01 and R-02** as above.
+- **Checked and sound:**
+  - A payment's `reserve` record is queued before its `forwarded` record (`src/actor.rs:544-572`, `:630-643`), and the single writer keeps them in order.
+  - A ratchet rise is committed (fsynced) before its reply.
+  - The signal thread's `stopped` record is the run's last.
+  - `mark_forwarded` refuses anything but `Held` (F-15).
+  - An unknown outcome joins the PEP-wide unresolved set before it changes state (`src/engine.rs:2440-2454`).
+- **R-06, stated plainly.** Before R1 (c), a hole could only appear after the last fsync, where truncation is correct. After it, a hole can sit in front of records that describe executed calls. The fix belongs at boot (R-01's fix), not in the hold.
+
+## Round 3: evidence integrity (the hunt for cheating)
+
+| Suspect | Finding | Root cause |
+|---|---|---|
+| G4 history | **Hidden failures (R-04).** | The generator overwrites the report every block, and the history is a string in the generator's source, last edited 2026-11-24. No rule says every official block is recorded. |
+| Sabotage coverage | **Overstated (R-05).** | Switches exist only where a one-line source substitution removes a defence. The process, network and transport defences need Compose-level sabotage, which was never built. |
+| G3 count | **Padded (R-11).** | The gate is a count with no distinctness rule, and the class size was set by division. |
+| R1 (c) | **Invariant moved to meet a gate (R-06).** | WSL2's fsync tail (p90 22 to 35 ms) made fsync-before-forward impossible inside 25 ms p99; the invariant moved instead of the environment. |
+| G4 conditions | Defensible but must be disclosed: stub tools' state on tmpfs (`5cacdb7`), 64 warm threads per pool (`f2e05fd`), the PEP capped at 2 CPUs. | Tuning for the measurement. Each step is reasonable, but the report should list them as conditions of the result. |
+| Assertions removed | **None.** No commit removes more assertions than it adds (script over all 69 commits). | — |
+| Thresholds loosened | **None.** The e2e 150 ms bound has been unchanged since `8ccab9c`; CI's flake was fixed in the environment (`575b486`), not by loosening it. | — |
+| Ignored tests | **All run.** The peercred ones run as root in CI (`.github/workflows/ci.yml:109-146`); `rv5_attacks` runs in CI and as loop step 8. | — |
+| Backdoors | **None.** No `env::var` outside the peercred test helpers, no `cfg!(debug_assertions)` switches, and `lenient-numbers` is not built into any image (the Dockerfile `cargo build` line has no features). | — |
+| `expected="any"` attacks | **Legitimate.** Each asserts its property in its follow-up, and the two hold attacks are proven by sabotage. | — |
+| The `eyJ` check (`575b486`) | **Narrower, not weaker, for credentials.** It still catches every JWS. It now exists twice, once in Rust (`tests/e2e.rs` `jws_at`) and once in Python (`compose/check.py` `JWS`), and the two must change together. | — |
+
+## Round 4: infrastructure and supply chain
+
+- **Sound:**
+  - Images: base images pinned by digest; `scratch` images, run as non-root (`Dockerfile`).
+  - Compose: `read_only`, `cap_drop: [ALL]`, `no-new-privileges` and no network for the agent, PEP, operator and oracle (`compose.yaml`).
+  - Seccomp: an `AF_UNIX`-only `socket` allow-list, with `io_uring_setup` refused (`seccomp-unix-only.json`, `compose/make-seccomp.py`).
+  - CI: actions pinned to commit SHAs, `permissions: contents: read` and `persist-credentials: false` (`.github/workflows/ci.yml`).
+- **Findings:**
+  - R-08.
+  - The broker and the tools have no `mem_limit` or `pids_limit` (S4).
+  - Sabotage and G4 never run in CI, so that evidence exists on one laptop (S3, process).
+
+## Round 5: code quality (the curmudgeon's pass)
+
+- **Comments as a decoder ring.**
+  - 19% of production lines are comments.
+  - They cite 36 plan and review codes 422 times (R1 49, RV4 38, RV5 38, L1 37, P1 33, …). None of them means anything without `WEEK2_PLAN.md`, a 2,544-line file whose status line is one 1,700-character sentence.
+  - Fix: a comment states the rule; a code is allowed only in a trailing `(L1)`. [docs/reference/glossary.md](../docs/reference/glossary.md) now decodes them.
+- **History in code.**
+  - `src/pool.rs:3-8` ("Measured on 2026-11-24 …") and `src/journal.rs:839-841` ("on this machine costs 3.1 ms").
+  - My own `compose/kit.py` `BOOT_RESTARTS` comment ("the first landed in each of the 3 runs on this machine").
+  - Measurements rot; they belong in commits and the plan.
+- **Copy-paste.**
+  - 10 copies of `fn log` (one per binary).
+  - Three clock helpers: `tokens::unix_now`, `decision_log::unix_ms` and `stubs::now_ms`.
+  - The poll-outcome `match` twice (R-14).
+  - Nine hard-coded `sleep(1.1)` boot-second waits across six Python suites.
+- **Dead weight and small lies.**
+  - `impl InMemoryLabelStore {}` is empty (`src/engine.rs:726`).
+  - `Headers::iter` says "names as sent", but the names are lower-cased (`src/http.rs:134` against `:125`).
+  - `g_amount` returns a `G_prov` denial (`src/engine.rs:3077`), unreachable but wrong.
+  - `compose/latency.py`'s docstring promises "10,500 calls after 500 warm-up calls", but `MEASURED` is 10,000 (`:44-46`).
+- **Types that could carry invariants but don't:** R-09.
+- **What is good:**
+  - Every guard function is pure.
+  - Every amount uses checked arithmetic.
+  - The HTTP subset is genuinely strict.
+  - `HostAuthority` makes F-13 a compiler property.
+  - This is not a sloppy codebase; it is a verbose one.
+
+## Fixed
+| ID | Fix | Test |
+|---|---|---|
+| R-01 | `Journal::open` truncates only a torn tail. A hole (a NUL with data after it) is first copied, fsynced, to `<journal>.hole-N`, and boot leaves the unsynced marker, so no episode starts until `resume`; if the copy or the marker fails, boot stops with the file untouched. Sequence numbers were not added: on ext4 and XFS a lost page reads as zeros, so the NUL test finds it, and the Week 3 SQLite journal replaces the format | `journal::tests::a_hole_is_kept_aside_and_holds_episodes_until_resume`, `a_hole_that_cannot_be_kept_stops_boot_with_the_journal_untouched` |
+| R-02 | `resume` commits `Resumed` first, then removes the marker; a failure at either step keeps the hold and the marker | `registry::tests::a_resume_the_journal_refuses_keeps_the_marker_and_the_hold` |
+| R-03 | `config::load` refuses an agent uid equal to the operator's or the broker's, and boot refuses one equal to the PEP's own, unless the config sets `"test_shared_uids": true` (the e2e and RV5 worlds, and the D2 spike's runner, do) | `config::tests::an_agent_never_shares_a_uid_with_the_operator_or_the_broker` |
+
+## Fix plan, in order
+
+| Fix | Severity | What to do |
+|---|---|---|
+| R-01 | S2 | At boot, truncate only a tail that is a partial last line followed by zeros. If any non-zero byte follows the first NUL, copy the file aside (`journal.jsonl.hole-<boot_id>`), hold until `resume`, and say so. Add a sequence number to every record, so replay can see a gap. |
+| R-02 | S3 | Commit `Resumed`, then remove the marker. A marker that outlives a `Resumed` holds again. |
+| R-03 | S2 | Refuse to start when the agent's uid or gid equals the operator's or the broker's, unless the config explicitly says `"test_shared_uids": true`; e2e sets it. |
+| R-04 | S2 | Being done in a separate session. Make `latency.py` append every official block (tree, date, environment, per-run results) to a committed ledger, `reports/G4 runs.jsonl`, and render the history from that ledger. Correct `results.md:26`. |
+| R-05 | S2 | Build Compose-level sabotage for C-NET, C-PROC, C-FWD, C-CTL and C-EPI. Until then, report G1 as "63 held, 30 proven able to fail". |
+| R-11 | S3 | Count distinct inputs per class, require at least 10 distinct per class, and report distinct and total side by side. |
+| R-07, R-08, R-09, R-10, R-12, R-13, R-14, R-15 | S3, S4 | In any order, each with a test that fails before the fix. |
+
+## Appendix A: probes
+
+Both tests ran in a scratch copy of `9467f16` (`git archive HEAD`), with no change to the real tree.
+
+**Probe A**, added to `src/journal.rs` tests. It passed, which confirms R-01:
+
+```rust
+let first = reserve(EID, 1, "pay", "INV-1", 1000).to_line().unwrap();
+let lost = reserve(EID, 2, "pay", "INV-2", 2000).to_line().unwrap();
+let later = forwarded(EID, 2).to_line().unwrap();
+fs::write(dir.journal(), [first.as_slice(), &vec![0u8; lost.len()], later.as_slice()].concat()).unwrap();
+let (_journal, records) = dir.open().unwrap();
+assert_eq!(records, vec![reserve(EID, 1, "pay", "INV-1", 1000)]);   // rid 2's forward is gone
+assert!(!fs::read(dir.journal()).unwrap().windows(later.len()).any(|w| w == later.as_slice()));
+```
+
+**Probe B**, added to `src/registry.rs` tests with the fixture's journal handle exposed. It passed, which confirms R-02:
+
+```rust
+registry.hold_until_resumed("unsynced".to_owned(), Some(marker.clone()));
+fixture.journal.close(&Record::Stopped { boot_id: "00000000-0000-4000-8000-000000000000".to_owned() }).unwrap();
+assert!(registry.resume(&host()).is_err());          // Err(Unavailable)
+assert!(!marker.exists());                           // already deleted
+assert_eq!(registry.start(&host(), "a").err(), Some(ControlError::NeedsResume)); // in memory only
+```

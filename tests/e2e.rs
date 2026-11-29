@@ -207,6 +207,8 @@ impl World {
     /// Writes every config, the pins and the signed lockfile, replacing any already there.
     fn write_files(&self) {
         let (uid, gid) = ids();
+        // Every process here runs as the test user, so the PEP's config sets `test_shared_uids`,
+        // which no deployment may (it turns the control socket's peer check off).
         // `warm_threads` is 2 in both configs. The tests run several worlds at a time, and by default
         // (one per connection, 16 here) each world's PEP and broker would start 96 threads at boot,
         // competing with the calls that the timing checks measure.
@@ -282,7 +284,7 @@ impl World {
         fs::write(
             self.path("pep.json"),
             format!(
-                r#"{{"agent":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"operator":{{"uid":{uid},"gid":{gid},"socket":"{}"}},
+                r#"{{"test_shared_uids":true,"agent":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"operator":{{"uid":{uid},"gid":{gid},"socket":"{}"}},
                 "broker":{{"uid":{uid},"gid":{gid},"socket":"{}"}},"pep":{{"spiffe_id":"spiffe://corp.example/pep","pubkey_dir":"{}"}},
                 "lockfile":{{"path":"{}","min_accepted_epoch":7,{}}},
                 "journal":{{"path":"{}","lock":"{}"}},"log":{{"path":"{}","max_bytes":1048576}},

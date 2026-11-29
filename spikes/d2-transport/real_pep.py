@@ -60,6 +60,7 @@ json.dump({"socket": p("broker/broker.sock"), "pep": {"uid": uid, "gid": gid}, "
            "replay_cache_entries": 1000, "clock_skew_ms": 2000, "connections": 16, "upstream_timeout_ms": 5000,
            "log": p("logs/broker.jsonl")}, open(p("broker.json"), "w"))
 json.dump({
+    "test_shared_uids": True,   # every component runs as this one user
     "agent": {"uid": uid, "gid": gid, "socket": p("pep/agent.sock")},
     "operator": {"uid": uid, "gid": gid, "socket": p("ctl/ctl.sock")},
     "broker": {"uid": uid, "gid": gid, "socket": p("broker/broker.sock")},
