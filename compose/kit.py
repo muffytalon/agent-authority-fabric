@@ -649,7 +649,7 @@ def fwd_meta(window):
                              "io.modelcontextprotocol/clientInfo"}
         if extra:
             return f"upstream _meta also holds {sorted(extra)}"
-        if "agent-chosen" in json.dumps(body) or "eyJ" in json.dumps(body):
+        if "agent-chosen" in json.dumps(body) or check.JWS.search(json.dumps(body)):
             return "an agent value or a token arrived"
     return after
 

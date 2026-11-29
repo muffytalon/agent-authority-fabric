@@ -149,7 +149,7 @@ def proc_token(window):
     thread.join()
     if not seen:
         return "no stub-agent was running to look at, so this saw nothing"
-    if any(agent.token in text or "eyJ" in text for row in seen for text in row):
+    if any(agent.token in text or check.JWS.search(text) for row in seen for text in row):
         return "a token is in a stub-agent's argv or environment"
     if status(box.get("reply")) != "executed":
         return f"the call under observation was {box.get('reply')}"
