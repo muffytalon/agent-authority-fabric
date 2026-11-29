@@ -19,7 +19,7 @@ The controls run first. A sandbox that blocks nothing because the probe is broke
 that reads the wrong files, would otherwise look exactly like a clean result. `--only`, which may repeat, runs the
 tests whose name holds TEXT. Exits 0 only if everything held. Tokens never reach the output.
 """
-import base64, io, json, os, re, subprocess, sys, tarfile, time
+import base64, io, json, os, re, subprocess, sys, tarfile, threading, time
 
 import check
 from check import dc, expect, fetch, in_background, journal_results, lines, pointer, run
@@ -1460,25 +1460,88 @@ def g3_proofs():
     time.sleep(1.1)
     replay_class("after a broker restart, issued before it booted", enough(fresh))
 
-    # A proof issued in the broker's boot second: reads run across a restart, and any that land in
-    # that second are refused on first use, then replayed.
-    agent = Agent("pay")
-    invoice = next(PLAIN)
-    before_log, before_proofs = len(lines("oracle", BROKER_LOG)), len(lines("oracle", PROOFS))
-    run(["docker", "kill", check.container("broker")])
-    thread, _ = in_background(agent.send, [{"request": call_request("get_invoice", {"invoice_id": invoice}, agent.token),
-                                            "delay_ms": 110}] * 18)
-    dc("up", "-d", "--no-deps", "broker")
-    thread.join()
-    agent.close()
-    in_boot_second = [line for line in lines("oracle", BROKER_LOG)[before_log:] if line.get("reason") == "call proof refused"]
-    print(f"note G3: {len(in_boot_second)} calls landed in the broker's boot second", flush=True)
-    window_lines = lines("oracle", PROOFS)[before_proofs:]
-    if window_lines:
-        time.sleep(1.1)
-        replay_class("issued in the broker's boot second", enough(window_lines))
+    # A proof issued in the broker's boot second: refused on first use, then replayed.
+    landed, problem = boot_second_proofs()
+    if problem:
+        expect("G3: the broker's boot second refused only its own proofs", False, problem)
+    elif not landed:
+        expect(f"G3: a proof landed in the broker's boot second, in {BOOT_RESTARTS} restarts", False)
     else:
-        expect("G3: a proof was captured around the broker's boot", False)
+        time.sleep(1.1)
+        replay_class("issued in the broker's boot second", enough(landed), "call proof refused")
+
+
+BOOT_RESTARTS = 4   # the first landed in each of the 3 runs on this machine; each retry costs about 10 s
+
+
+def next_poll(server_id, timeout_s=15):
+    """Waits until the PEP's next drift poll of `server_id` reaches the broker: `False` if none did."""
+    seen = len(lines("oracle", BROKER_LOG))
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if any(line.get("method") == "tools/list" and line.get("server_id") == server_id
+               for line in lines("oracle", BROKER_LOG)[seen:]):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def iat(line):
+    return json.loads(unb64(proof_of(line).split(".")[1]))["iat"]
+
+
+def boot_second_proofs():
+    """The proofs that reached the broker in its boot second, each refused there (R1), and a problem
+    if the logs show the cutoff wrong.
+
+    Reads run across a restart until the broker is healthy and its boot second has passed, however
+    slowly it starts (on a CI runner, more than the 2 s that a fixed burst used to cover). The
+    restart comes just after a drift poll of `a` (step 10), and by `docker start`: a poll while the
+    broker is down suspends `a` until the next succeeds, 4 to 6 s apart, so no read would reach the
+    broker in its boot second, and `docker compose up` alone took about 4 s. A restart can still
+    miss: the boot second ends when the clock's second does, perhaps before the first read after
+    the bind, or the broker is down past the next poll. Then it restarts again."""
+    for restart in range(1, BOOT_RESTARTS + 1):
+        agent = Agent("pay")
+        request = call_request("get_invoice", {"invoice_id": next(PLAIN)}, agent.token)
+        before_log, before_proofs = len(lines("oracle", BROKER_LOG)), len(lines("oracle", PROOFS))
+        broker = check.container("broker")   # before the poll: `docker compose ps` takes a while
+        polled = next_poll("a")
+        stop, replies = threading.Event(), {}
+
+        def send():
+            while not stop.is_set():   # batches of about a second, under the rate limit (10 a second)
+                for kind, count in agent.send([{"request": request, "delay_ms": 110}] * 9)[1].items():
+                    replies[kind] = replies.get(kind, 0) + count
+        run(["docker", "kill", broker])
+        sender = threading.Thread(target=send)
+        sender.start()
+        try:
+            # `docker start` brings it back in well under a second; `up` takes seconds more.
+            run(["docker", "start", broker])
+            dc("up", "-d", "--wait", "--wait-timeout", "120", "--no-deps", "broker")
+            time.sleep(1.1)   # still sending, past the boot second
+        finally:
+            stop.set()
+            sender.join()
+            agent.close()
+        refused = {line.get("upstream_id") for line in lines("oracle", BROKER_LOG)[before_log:]
+                   if line.get("method") == "tools/call" and line.get("reason") == "call proof refused"}
+        captured = lines("oracle", PROOFS)[before_proofs:]
+        print(f"note G3: restart {restart} ({'just after a poll' if polled else 'no poll seen'}): {len(refused)} of "
+              f"the {len(captured)} calls that reached the broker landed in its boot second; replies {replies}", flush=True)
+        if not refused:
+            continue
+        landed = [line for line in captured if json.loads(line["body"]).get("id") in refused]
+        if len(landed) != len(refused):
+            return [], f"{len(refused)} refused in the broker's log, {len(landed)} of them captured"
+        # The cutoff: every proof it refused was issued before every proof it took.
+        late = max(iat(line) for line in landed)
+        early = [iat(line) for line in captured if line not in landed and iat(line) <= late]
+        if early:
+            return [], f"{len(early)} proofs issued by the second of a refused one ({late}) were not refused"
+        return landed, None
+    return [], None
 
 
 def g3_tokens():
