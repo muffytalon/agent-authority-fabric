@@ -30,6 +30,9 @@ PROBE_IMAGE = "pep-gate1/tool-a:dev"   # debian:bookworm-slim, whose perl-base i
 HARDENED = {"pep", "oracle", "agent", "operator"}   # the AF_UNIX-only profile (§4)
 SERVICES = ["pep", "broker", "oracle", "tool-a", "tool-b"]
 failures = []
+# A token or a Call Proof is a JWS: its JSON header encodes to `eyJ`, and a dot ends that part.
+# A bare `eyJ` proves nothing: a random digest or jti holds one once in 262,144 places.
+JWS = re.compile(r"eyJ[A-Za-z0-9_-]*\.")
 
 
 def redact(text):
@@ -580,7 +583,7 @@ def check_join():
             joined += 1
     expect(f"oracle join: every execution ({joined}) joins to an allow and an outcome", joined > 0 and not problems, problems)
     for name in ["decisions.jsonl", "decisions.jsonl.protocol"]:
-        expect(f"{name}: no token or proof", "eyJ" not in fetch("oracle", f"/logs/pep/{name}"))
+        expect(f"{name}: no token or proof", not JWS.search(fetch("oracle", f"/logs/pep/{name}")))
 
 
 def main():

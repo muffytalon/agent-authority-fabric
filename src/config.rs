@@ -17,6 +17,7 @@ use crate::engine::{
 };
 use crate::jcs::{self, JcsError, JcsObject, JcsValue, ParseOptions};
 use crate::lockfile::{self, Lockfile};
+use crate::pool::Pool;
 use crate::schema::SchemaError;
 use crate::tokens::EPISODE_MAX_LIFETIME_SECS;
 use crate::tokens::Es256Verifier;
@@ -362,6 +363,8 @@ pub struct RuntimeLimits {
     pub drift_poll_ms: u64,
     /// Deadline of one drift poll (L1).
     pub drift_poll_deadline_ms: u64,
+    /// Threads each of the PEP's pools starts at boot and keeps (G4, [`crate::pool::Pool::warm`]).
+    pub warm_threads: usize,
 }
 
 /// The whole config.
@@ -624,6 +627,29 @@ fn defaulted(fields: &mut Fields<'_>, key: &str, default: u64) -> Result<u64, Lo
     }
 }
 
+/// The optional `warm_threads` member: how many threads each pool starts at boot and keeps, so a
+/// burst after a stall finds them waiting (G4). At most [`Pool::WARM_MAX`]; zero starts none. By
+/// default `connections`, capped at [`Pool::WARM_MAX`]. A test that times calls while many
+/// processes boot sets it low, so their thread starts do not compete with the calls it times.
+pub(crate) fn warm_threads(
+    fields: &mut Fields<'_>,
+    connections: usize,
+) -> Result<usize, LoadError> {
+    let path = fields.path_of("warm_threads");
+    if fields.optional("warm_threads").is_none() {
+        return Ok(connections.min(Pool::WARM_MAX));
+    }
+    let count = usize::try_from(fields.u64("warm_threads")?)
+        .map_err(|_| LoadError::at(&path, Problem::Invalid("too large")))?;
+    if count > Pool::WARM_MAX {
+        return Err(LoadError::at(
+            &path,
+            Problem::Invalid("at most 64, the pools' cap"),
+        ));
+    }
+    Ok(count)
+}
+
 fn positive_u32(fields: &mut Fields<'_>, key: &str) -> Result<u32, LoadError> {
     let path = fields.path_of(key);
     u32::try_from(fields.positive(key)?)
@@ -631,8 +657,9 @@ fn positive_u32(fields: &mut Fields<'_>, key: &str) -> Result<u32, LoadError> {
 }
 
 fn limits_section(mut fields: Fields<'_>) -> Result<RuntimeLimits, LoadError> {
+    let connections = fields.positive_usize("connections")?;
     let limits = RuntimeLimits {
-        connections: fields.positive_usize("connections")?,
+        connections,
         control_connections: fields.positive_usize("control_connections")?,
         header_bytes: fields.positive_usize("header_bytes")?,
         body_bytes: fields.positive_usize("body_bytes")?,
@@ -664,6 +691,7 @@ fn limits_section(mut fields: Fields<'_>) -> Result<RuntimeLimits, LoadError> {
             "drift_poll_deadline_ms",
             DEFAULT_DRIFT_POLL_DEADLINE_MS,
         )?,
+        warm_threads: warm_threads(&mut fields, connections)?,
     };
     let fail = |key: &str, why| Err(LoadError::at(&fields.path_of(key), Problem::Invalid(why)));
     if limits.header_bytes > crate::http::MAX_HEAD_BYTES {
@@ -1064,6 +1092,11 @@ mod tests {
         assert_eq!(config.limits.step_up_timeout_ms, 45_000);
         assert_eq!(config.limits.drift_poll_ms, 5_000);
         assert_eq!(config.limits.drift_poll_deadline_ms, 3_000);
+        // G4: one warm thread per connection, up to the pools' cap.
+        assert_eq!(
+            config.limits.warm_threads,
+            config.limits.connections.min(Pool::WARM_MAX)
+        );
         // Pins.
         let pins = &config.pins;
         assert_eq!(pins.release_epoch, 7);
@@ -1216,6 +1249,19 @@ mod tests {
                 "limits.drift_poll_deadline_ms",
                 "must be below drift_poll_ms"
             )
+        );
+        // `warm_threads`: zero to the pools' cap.
+        for count in [0, 2, 64] {
+            let set = edit(
+                &config_with(PINS),
+                r#""episodes": 8,"#,
+                &format!(r#""episodes": 8, "warm_threads": {count},"#),
+            );
+            assert_eq!(load_str(&set).unwrap().limits.warm_threads, count);
+        }
+        assert_eq!(
+            with(r#""warm_threads": 65"#),
+            invalid("limits.warm_threads", "at most 64, the pools' cap")
         );
         assert_eq!(
             error(

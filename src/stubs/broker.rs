@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::config::{Fields, LoadError, Problem, is_plain_name, lockfile_section};
+use crate::config::{Fields, LoadError, Problem, is_plain_name, lockfile_section, warm_threads};
 use crate::engine::{ArgRole, EffectClass, EntityKind, ToolPolicy, entity_key, idempotency_key};
 use crate::forward::{CALL_PROOF_META_KEY, OUTCOME_META_KEY, PROTOCOL_VERSION};
 use crate::http::{Request, Status, response};
@@ -103,6 +103,8 @@ pub struct BrokerConfig {
     pub clock_skew_secs: u64,
     /// Connections served at once.
     pub connections: usize,
+    /// Threads each of its pools starts at boot and keeps (G4, `warm_threads`).
+    pub warm_threads: usize,
     /// The deadline for a tool server's answer.
     pub upstream_timeout: Duration,
     /// The broker's log.
@@ -178,6 +180,7 @@ pub fn load(
         );
     }
     route_fields.done()?;
+    let connections = fields.positive_usize("connections")?;
     let config = BrokerConfig {
         socket,
         pep: pep_ids,
@@ -186,7 +189,8 @@ pub fn load(
         routes,
         replay_cache_entries: fields.positive_usize("replay_cache_entries")?,
         clock_skew_secs: fields.u64("clock_skew_ms")?.checked_div(1000).unwrap_or(0),
-        connections: fields.positive_usize("connections")?,
+        connections,
+        warm_threads: warm_threads(&mut fields, connections)?,
         upstream_timeout: Duration::from_millis(fields.positive("upstream_timeout_ms")?),
         log: fields.path("log")?,
     };
@@ -290,12 +294,13 @@ pub fn serve(
     let boot_second = unix_now().map_err(|error| error.to_string())?;
     let socket = config.socket.clone();
     let connections = config.connections;
+    let warm = config.warm_threads;
     let pep = config.pep;
     let broker = Arc::new(Broker::open(config, boot_second)?);
     let bound = bind_safe_listener(&socket).map_err(|error| error.to_string())?;
     // Threads for a burst, started now, as the PEP does (G4).
-    crate::serve::warm_connections(connections)
-        .and_then(|()| crate::upstream::warm_connectors(connections))
+    crate::serve::warm_connections(warm)
+        .and_then(|()| crate::upstream::warm_connectors(warm))
         .map_err(|error| format!("warm threads: {error}"))?;
     ready();
     accept_loop_with(
@@ -1022,6 +1027,15 @@ mod tests {
         assert_eq!(
             load_with(8, "unix:/a", b"s3cret").unwrap().routes["a"].credential,
             "s3cret"
+        );
+    }
+
+    #[test]
+    fn the_broker_warms_one_thread_per_connection_up_to_the_cap() {
+        assert_eq!(load_config(8, "unix:/a").unwrap().warm_threads, 8);
+        assert_eq!(
+            load_config(100, "unix:/a").unwrap().warm_threads,
+            crate::pool::Pool::WARM_MAX
         );
     }
 

@@ -353,7 +353,7 @@ fn run(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("reaper thread: {error}"))?;
 
     // Threads for a burst, started now: starting dozens at once after a stall costs most (G4).
-    let warm = limits.connections;
+    let warm = limits.warm_threads;
     serve::warm_connections(warm)
         .and_then(|()| serve::warm_watchers(warm))
         .and_then(|()| actor::warm_upstream_workers(warm))

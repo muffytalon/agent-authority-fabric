@@ -1034,7 +1034,7 @@ The order follows RV2: p256, peer identity and the lock file come before the bin
 | `journal` | `path`, `lock` (R1) |
 | `log` | `path` (on `pep-log`), `max_bytes` (RV3 B4) |
 | `intents` | name → `PepIntent` plus its `SeqPolicy`; the Week 2 stand-in for RAR. The name is the ledger key (R1, RV4 #5), and an invoice intent must set `per_entity_max_uses: 1` (RV4 #1) |
-| `limits` | `connections`, `control_connections` (H1), `header_bytes`, `body_bytes`, `read_timeout_ms`, `upstream_timeout_ms` (10,000), `step_up_timeout_ms` (45,000; the two together ≤ 55,000, checked at load, P1), `episode_idle_ms`, `episode_lifetime_ms` (8 h, the token's ceiling, and from 1 s; added in step 9 so `exp` can be tested in Compose), `episodes`, `call_burst`, `call_rate_per_s`, `clock_skew_ms`, `replay_cache_entries`, `drift_poll_ms`, `drift_poll_deadline_ms` (L1) |
+| `limits` | `connections`, `control_connections` (H1), `header_bytes`, `body_bytes`, `read_timeout_ms`, `upstream_timeout_ms` (10,000), `step_up_timeout_ms` (45,000; the two together ≤ 55,000, checked at load, P1), `episode_idle_ms`, `episode_lifetime_ms` (8 h, the token's ceiling, and from 1 s; added in step 9 so `exp` can be tested in Compose), `episodes`, `call_burst`, `call_rate_per_s`, `clock_skew_ms`, `replay_cache_entries`, `drift_poll_ms`, `drift_poll_deadline_ms` (L1), `warm_threads` (optional: the threads each pool starts at boot and keeps, 0 to 64, by default `connections` up to 64; added after Gate 1 so the end-to-end worlds can warm 2) |
 | `pins` | Step 7's unsigned lockfile v1 payload (L1). Gone since step 10: the PEP and the broker load the signed lockfile at `lockfile.path`, and the stub tool servers read the bare payload beside it |
 
 **Config and lockfile payload as built (step 7).** L1 fixed what the payload holds; this is its shape (`src/lockfile.rs`, `src/config.rs`).
@@ -1160,7 +1160,7 @@ The order follows RV2: p256, peer identity and the lock file come before the bin
 
   The broker forwards a proof-less request only for those two methods.
 - **Routing:** `/mcp/{server_id}`, through a static `server_id → endpoint` table in the broker's own config, not the lockfile, so `lock-scan`'s first scan does not depend on a lockfile (RV4 #12).
-- **The broker's config and lockfile (RV4 #12).** The broker has its own config (`/etc/broker`: the routes, the credential paths, `replay_cache_entries`, `clock_skew_ms` and `poll_connections`), and mounts the same lockfile as the PEP, read-only. From the lockfile it takes `release_epoch`, each tool's `tool_schema_digest` and which tools are payments (SPEC §3.4).
+- **The broker's config and lockfile (RV4 #12).** The broker has its own config (`/etc/broker`: the routes, the credential paths, `replay_cache_entries`, `clock_skew_ms`, `poll_connections` and, optional as in the PEP's `limits`, `warm_threads`), and mounts the same lockfile as the PEP, read-only. From the lockfile it takes `release_epoch`, each tool's `tool_schema_digest` and which tools are payments (SPEC §3.4).
   - On a re-sign the broker restarts first, with the new lockfile, and then the PEP. In between, the old PEP's proofs carry the old epoch and are refused, which fails closed.
 - **Broker duties:**
   - verify the Call Proof (T1), including `iat` after its boot second;

@@ -207,6 +207,9 @@ impl World {
     /// Writes every config, the pins and the signed lockfile, replacing any already there.
     fn write_files(&self) {
         let (uid, gid) = ids();
+        // `warm_threads` is 2 in both configs. The tests run several worlds at a time, and by default
+        // (one per connection, 16 here) each world's PEP and broker would start 96 threads at boot,
+        // competing with the calls that the timing checks measure.
         fs::write(self.path("pins.json"), &self.pins_text).unwrap();
         fs::write(self.path("lockfile.dsse.json"), signed_lockfile(&self.pins)).unwrap();
         for (server, credential) in [("a", "credential-a"), ("b", "credential-b")] {
@@ -255,7 +258,7 @@ impl World {
                 r#"{{"socket":"{}","pep":{{"uid":{uid},"gid":{gid}}},"pep_key":"{}",
                 "lockfile":{{"path":"{}","min_accepted_epoch":7,{}}},
                 "routes":{{"a":{{"endpoint":"unix:{}","credential":"{}"}},"b":{{"endpoint":"unix:{}","credential":"{}"}}}},
-                "replay_cache_entries":1000,"clock_skew_ms":2000,"connections":16,"upstream_timeout_ms":{},"log":"{}"}}"#,
+                "replay_cache_entries":1000,"clock_skew_ms":2000,"connections":16,"warm_threads":2,"upstream_timeout_ms":{},"log":"{}"}}"#,
                 p("broker/broker.sock"),
                 p("pub/call-proof.pub"),
                 p("lockfile.dsse.json"),
@@ -285,7 +288,7 @@ impl World {
                 "journal":{{"path":"{}","lock":"{}"}},"log":{{"path":"{}","max_bytes":1048576}},
                 "limits":{{"connections":16,"control_connections":4,"header_bytes":16384,"body_bytes":1048576,"read_timeout_ms":5000,
                   "upstream_timeout_ms":{},"step_up_timeout_ms":{},"episode_idle_ms":600000,"episodes":4,"call_burst":50,"call_rate_per_s":50,
-                  "clock_skew_ms":2000,"replay_cache_entries":1000}},
+                  "clock_skew_ms":2000,"replay_cache_entries":1000,"warm_threads":2}},
                 "intents":{{"pay":{},"notes":{},"chaos":{}}}}}"#,
                 p("pep/agent.sock"),
                 p("ctl/ctl.sock"),
@@ -716,7 +719,33 @@ fn oracle_join(world: &World) {
     assert_eq!(verdict.open_legs, 0, "every allow has its outcome");
     // Nothing secret is logged: no token, no proof.
     let raw = fs::read_to_string(world.path("logs/decisions.jsonl")).unwrap();
-    assert!(!raw.contains("eyJ"));
+    assert_eq!(
+        jws_at(&raw),
+        None,
+        "a token or proof is in the decision log"
+    );
+}
+
+/// Where `text` first holds a JWS, as every token and Call Proof is: its JSON header encodes to
+/// `eyJ`, and a dot ends that part. A bare `eyJ` proves nothing: a random `jti` or F-07 key holds
+/// one once in 262,144 places, and a decision log here has about 700 such places.
+fn jws_at(text: &str) -> Option<usize> {
+    let base64url = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    text.match_indices("eyJ").map(|(at, _)| at).find(|&at| {
+        let rest = text.as_bytes().get(at..).unwrap_or_default();
+        rest.iter().find(|byte| !base64url(byte)) == Some(&b'.')
+    })
+}
+
+#[test]
+fn a_jws_is_found_and_a_chance_eyj_is_not() {
+    let token = "eyJhbGciOiJFUzI1NiJ9.eyJlaWQiOiIwMSJ9.c2ln";
+    let line = format!(r#"{{"jti":"aq-eyJv_R1","token":"{token}"}}"#);
+    assert_eq!(jws_at(&line), line.find(token));
+    assert_eq!(jws_at(&format!("{token}\n")), Some(0));
+    // A chance `eyJ` inside a jti and an F-07 key, as in a real decision line.
+    let chance = r#"{"idempotency_key":"pep-RGzeyJHRzOp","jti":"aq-mz_v_R1MeyJ"}"#;
+    assert_eq!(jws_at(chance), None);
 }
 
 #[test]
