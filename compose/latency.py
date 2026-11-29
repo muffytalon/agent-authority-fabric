@@ -2,8 +2,12 @@
 
 Usage, from the root of the WSL-side clone:
     PEP_SECRETS_DIR=~/.config/pep-gate1/secrets python3 compose/latency.py [--keep]
+    python3 compose/latency.py --history    # re-render the report's history from the ledger; no run
 
-It runs as its own project, `pep-load`, with compose/load.yaml over compose.yaml, and writes
+It runs as its own project, `pep-load`, with compose/load.yaml over compose.yaml. Every block,
+whole or stopped part way (SIGTERM included), is appended to `reports/G4 runs.jsonl`, and the
+report's "Every block" table and its all-blocks line are rendered from that ledger, so one clean
+block cannot stand for the whole record (review R-04). An official block writes
 `reports/Gate1 latency report.md`. One run can mislead on a shared machine, so it makes
 PEP_LOAD_RUNS runs (5), each from empty volumes, and the report shows every one. Each run:
 
@@ -26,12 +30,16 @@ Diagnostic switches, none of them part of a G4 record:
   hop by hop (WEEK2_PLAN §4, Step 11, 2026-11-24).
 - PEP_LOAD_DISK_PROBE=0 leaves out the disk probe.
 - PEP_LOAD_EXTRA_COMPOSE=FILE[:FILE] layers compose overrides on top.
+- PEP_LOAD_GAP_MS other than 250 changes the load.
+A block with any of them is recorded as diagnostic, and its report goes to PEP_LOAD_RAW (or to
+reports/gate1-logs/), never over the committed report.
 """
-import datetime, gzip, json, os, platform, sys, time
+import datetime, gzip, json, math, os, platform, re, signal, sys, time
 
 import check
 import kit
 from check import dc, expect, lines, run
+from gate1 import tree
 from kit import BIN, SOCKET, call_request, raw_request
 
 check.PROJECT = "pep-load"
@@ -48,10 +56,13 @@ RUNS = int(os.environ.get("PEP_LOAD_RUNS", 5))
 CONCURRENCY_CAP = 256
 G4_MS = 25
 REPORT = "reports/Gate1 latency report.md"
+# Append-only: one JSON object per block, official or diagnostic, whole or stopped (review R-04).
+LEDGER = "reports/G4 runs.jsonl"
+HISTORY_START, HISTORY_END = "<!-- every-block: rendered from reports/G4 runs.jsonl -->", "<!-- /every-block -->"
 DISK = "/var/lib/load"       # on the VM's disk, as the journal is
 STALL_GAP_MS = 1000          # slow calls further apart than this are two stalls
-# Kept in every report, so that a clean batch cannot stand for the whole record.
-EARLIER_RUNS = """Before this batch, 20 runs were made on 2026-11-06 with the journal as it is now. Fourteen met G4, including 8 of 8 in the batch just before this one. These six did not, with p99s of 21,855.71, 552.06, 138.48, 68.58, 55.76 and 42.88 ms, and the first two also had failed calls: 400 and 66.
+# What the numbers alone do not say about the early blocks; the numbers come from the ledger.
+NOTES = """On 2026-11-06, before 8ccab9c's batch, 20 runs were made with the journal as it was then. Fourteen met G4, including 8 of 8 in one batch. These six did not, with p99s of 21,855.71, 552.06, 138.48, 68.58, 55.76 and 42.88 ms, and the first two also had failed calls: 400 and 66.
 
 - **What those stalls looked like.** One stretch of a run, not a general tail. In the 552 ms run calls were slow from 50.3 s to 55.5 s, every failure fell inside that stretch, and the worst call waited 1.58 s. Medians did not move.
 - **The failures were the stall's, and failed closed.** Of the 66, 45 were payments denied `ProvenanceMissing`, because a payment arrived before its delayed lookup was recorded. The other 21 were reads answered `PEP_UNAVAILABLE`. The 400 were not broken down the same way: 393 denied and 7 unavailable.
@@ -253,6 +264,126 @@ def ms(us):
     return f"{us / 1000:.2f}"
 
 
+def switches():
+    """The diagnostic switches set for this block. Any one makes it a diagnostic block."""
+    found = [name for name in ("PEP_LOAD_RAW", "PEP_LOAD_EXTRA_COMPOSE") if os.environ.get(name)]
+    if os.environ.get("PEP_LOAD_DISK_PROBE", "1") == "0":
+        found.append("PEP_LOAD_DISK_PROBE=0")
+    if GAP_MS != 250:
+        found.append(f"PEP_LOAD_GAP_MS={GAP_MS}")
+    return found
+
+
+def record(runs, complete):
+    """Appends this block to the ledger, whole or stopped part way."""
+    entry = dict(
+        date=datetime.date.today().isoformat(), kind="diagnostic" if switches() else "official", tree=tree(),
+        committed_in=None, source="compose/latency.py", switches=switches(), complete=complete, planned_runs=RUNS,
+        runs=[dict(run=number, p99_ms=round(each["p99_ms"], 2) if math.isfinite(each["p99_ms"]) else None,
+                   met=each["passed"], succeeded=len(each["result"]["gate"]), count=each["result"]["count"],
+                   failed=each["result"]["failed"])
+              for number, each in enumerate(runs, 1)])
+    with open(os.path.join(check.ROOT, LEDGER), "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def ledger():
+    try:
+        with open(os.path.join(check.ROOT, LEDGER), encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def tally(entry):
+    """(runs, runs that met G4) of one ledger entry; the earliest entry kept only a summary."""
+    if entry.get("runs") is None:
+        return entry["summary"]["runs"], entry["summary"]["met"]
+    return len(entry["runs"]), sum(1 for each in entry["runs"] if each["met"])
+
+
+def all_blocks_line(entries):
+    official = [entry for entry in entries if entry["kind"] == "official"]
+    runs = sum(tally(entry)[0] for entry in official)
+    met = sum(tally(entry)[1] for entry in official)
+    since = min((entry["date"] for entry in official), default="the start")
+    return (f"**Every official block: G4 met in {met} of {runs} runs, over {len(official)} blocks since {since}.** "
+            f"`{LEDGER}` holds each block; \"Every block\" below lists them.")
+
+
+def history(entries):
+    """The "Every block" section: one row per official block, then the diagnostic blocks' count."""
+    def tree_of(entry):
+        if entry.get("tree"):
+            return f"`{entry['tree']}`"
+        if entry.get("head"):
+            return f"HEAD `{entry['head']}`"
+        return f"committed in `{entry['committed_in']}`" if entry.get("committed_in") else "—"
+
+    def worst(entry):
+        if entry.get("runs") is None:
+            known = entry["summary"].get("missed_p99_ms", [])
+        else:
+            known = [each["p99_ms"] for each in entry["runs"] if each.get("p99_ms") is not None]
+        return f"{max(known):,.2f}" if known else "—"
+
+    def failed(entry):
+        if entry.get("runs") is None:
+            total = sum(entry["summary"].get("failed_calls", []))
+        else:
+            total = sum(sum((each.get("failed") or {}).values()) for each in entry["runs"])
+        return f"{total:,}" if total else "none"
+
+    rows = []
+    for entry in entries:
+        if entry["kind"] != "official":
+            continue
+        runs, met = tally(entry)
+        stopped = "" if entry.get("complete", True) else f", stopped after {runs} of {entry.get('planned_runs', '?')}"
+        note = f" {entry['note']}" if entry.get("note") else ""
+        rows.append(f"| {entry['date']} | {tree_of(entry)} | {met} of {runs}{stopped} | {worst(entry)} | {failed(entry)} "
+                    f"| {entry['source']}.{note} |")
+    diagnostic = [entry for entry in entries if entry["kind"] == "diagnostic"]
+    d_runs = sum(tally(entry)[0] for entry in diagnostic)
+    d_met = sum(tally(entry)[1] for entry in diagnostic)
+    return f"""{HISTORY_START}
+## Every block
+Every official block, from the ledger `{LEDGER}`, oldest first. A block is official when it ran with no diagnostic switch. "Worst p99" is the worst run's p99 among those whose p99 was kept.
+
+| Date | Tree | G4 met | Worst p99 | Failed calls | Source |
+|---|---|---|---:|---:|---|
+{chr(10).join(rows)}
+
+Diagnostic blocks, run with a switch such as `PEP_LOAD_RAW` and a sampler beside them, are not G4 records: {len(diagnostic)} of them, with G4 met in {d_met} of {d_runs} runs. Each one is in the ledger.
+
+### Notes on the earlier blocks
+{NOTES}
+{HISTORY_END}"""
+
+
+def rerender():
+    """--history: rewrites the report's history and all-blocks line from the ledger, leaving the rest."""
+    path = os.path.join(check.ROOT, REPORT)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    entries = ledger()
+    section = history(entries)
+    if HISTORY_START in text:
+        text = re.sub(f"{re.escape(HISTORY_START)}.*?{re.escape(HISTORY_END)}", lambda _: section, text, count=1, flags=re.S)
+    else:   # a report written before the ledger: its hand-kept "Earlier runs" section goes
+        text, found = re.subn(r"## Earlier runs\n.*?(?=\n## )", lambda _: section + "\n", text, count=1, flags=re.S)
+        if not found:
+            raise SystemExit(f"{REPORT} has neither the history markers nor an \"Earlier runs\" section")
+    line = all_blocks_line(entries)
+    if re.search(r"^\*\*Every official block:.*$", text, re.M):
+        text = re.sub(r"^\*\*Every official block:.*$", lambda _: line, text, count=1, flags=re.M)
+    else:
+        text = re.sub(r"^(\*\*G4: met in .*)$", lambda m: f"{m.group(1)}\n\n{line}", text, count=1, flags=re.M)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"wrote {REPORT}'s history from {LEDGER}", flush=True)
+
+
 def write_report(runs):
     ordered = sorted(runs, key=lambda each: each["p99_ms"])
     middle = ordered[len(ordered) // 2]
@@ -278,11 +409,14 @@ def write_report(runs):
         f"| {ms(stall['late'])} | {ms(stall['sync'])} | {ms(stall['append'])} |"
         for number, each in enumerate(runs, 1) for stall in stalls(each["result"]))
     failed = {number: each["result"]["failed"] for number, each in enumerate(runs, 1) if each["result"]["failed"]}
+    entries = ledger()
     text = f"""# Gate 1 latency report (G4)
 
 Generated by `compose/latency.py` on {datetime.date.today()}. Times are in milliseconds.
 
 **G4: met in {met} of {len(runs)} runs, against a limit of {G4_MS} ms at p99.** The median run's p99 is {middle['p99_ms']:.2f} ms; the best is {ordered[0]['p99_ms']:.2f} ms and the worst {ordered[-1]['p99_ms']:.2f} ms.{f" Calls failed in these runs: {failed}." if failed else " Every measured call succeeded."}
+
+{all_blocks_line(entries)}
 
 ## Every run in this batch
 The gate for each run, from empty volumes, in the order they ran. The last three columns are the worst each probe saw, from threads that run no PEP code: a 1 ms sleep's lateness, a `sync_data` of a rewritten file on the same disk as the journal, and an append with no sync.
@@ -298,8 +432,7 @@ Every stretch of a run with a call over {G4_MS} ms, as seconds into the run, wit
 |---:|---|---:|---:|---:|---:|---:|
 {stall_rows or "| — | none | | | | | |"}
 
-## Earlier runs
-{EARLIER_RUNS}
+{history(entries)}
 
 ## The gate, in the median run
 O1's gate is the agent-side latency less the tool server's own time. It runs from the time the plan said each call should go, so a call kept waiting by an earlier one counts its wait.
@@ -340,9 +473,11 @@ The median run's probes, across the whole main run.
 - **On the measured path:** the journal's fsyncs, for each payment's `forwarded` record and each write's taint record (R1), and the ES256 sign at the PEP and verify at the broker.
 - **Left out:** step-up calls, which wait for a human.
 """
-    with open(os.path.join(check.ROOT, REPORT), "w", newline="\n") as f:
+    # A diagnostic block's report goes beside its raw data, never over the committed report.
+    target = os.path.join(os.environ.get("PEP_LOAD_RAW") or "reports/gate1-logs", "latency report.md") if switches() else REPORT
+    with open(os.path.join(check.ROOT, target), "w", newline="\n") as f:
         f.write(text)
-    print(f"wrote {REPORT}", flush=True)
+    print(f"wrote {target}", flush=True)
 
 
 def clean():
@@ -379,11 +514,16 @@ def one_run():
 
 
 def main():
+    if "--history" in sys.argv[1:]:
+        rerender()
+        return 0
     keep = "--keep" in sys.argv[1:]
     if not os.environ.get("PEP_SECRETS_DIR"):
         raise SystemExit("set PEP_SECRETS_DIR (WEEK2_PLAN §4)")
+    # SIGTERM unwinds through `finally`, so a stopped block is still recorded and cleaned up.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     dc(*PROFILES, "build")
-    runs = []
+    runs, complete = [], False
     try:
         for number in range(RUNS):
             print(f"note: run {number + 1} of {RUNS}", flush=True)
@@ -391,7 +531,10 @@ def main():
             if each is None:
                 return 1
             runs.append(each)
+        complete = True
     finally:
+        if runs:
+            record(runs, complete)
         if not keep:
             clean()
     write_report(runs)
