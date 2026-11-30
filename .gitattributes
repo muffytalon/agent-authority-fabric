@@ -1,5 +1,6 @@
 # WEEK2_PLAN step 8: files the containers and shells read stay LF on every checkout.
 *.sh            text eol=lf
+.githooks/*     text eol=lf
 Dockerfile*     text eol=lf
 compose.yaml    text eol=lf
 *.nft           text eol=lf

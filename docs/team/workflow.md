@@ -11,7 +11,7 @@ How a session works on this repo. The rules in CLAUDE.md come first; this file a
 4. **Make the change.**
    - Keep library code within CLAUDE.md §3 (no `unsafe`, no indexing, checked arithmetic, documented items).
    - Write comments to P-10.
-5. **Verify.** Run CLAUDE.md §2's eight commands, in WSL, with `CARGO_TARGET_DIR=$HOME/.cargo-target/pep-sidecar` and `RUSTFLAGS='-D warnings'`. Every one must pass with zero warnings.
+5. **Verify.** Run CLAUDE.md §2's eight commands, in WSL, with `CARGO_TARGET_DIR=$HOME/.cargo-target/pep-sidecar` and `RUSTFLAGS='-D warnings'`. Every one must pass with zero warnings. Run them with `scripts/loop.sh`: git's pre-commit and pre-push hooks refuse any tree without a stamped pass.
 6. **Review.** Run [review-protocol.md](review-protocol.md) at the depth the blast radius calls for.
 7. **Record.**
    - The plan's as-built log gets the change and what it was checked against.

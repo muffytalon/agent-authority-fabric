@@ -21,6 +21,7 @@ cargo test --release --test rv5_attacks -- --ignored --nocapture --test-threads=
 ```
 `cargo deny check` applies `deny.toml` (advisories, licences, bans, sources) and needs `cargo-deny` installed in WSL (`cargo install --locked cargo-deny`); its advisories check fetches the RustSec database. When a pin in `Cargo.toml` changes, also update `reports/Dependency unsafe record.md`.
 The loop is a gate, not a habit. Run the eight commands exactly as written: plain `cargo test` and the lenient-numbers pair both run, and neither stands in for the other. Issue `git commit` only in a turn after all eight results are back and green, never in the same batch as the loop. A commit that touches no Rust still needs the loop if Rust changed since its last full pass. An edit made through Bash skips the PostToolUse `cargo check` hook; the project's Stop hook re-checks any changed `.rs` file before the turn ends.
+`scripts/loop.sh` runs the eight and stamps the exact tree it tested (`--tree TREE-ISH` tests a staged tree or a commit on its own). Git's `.githooks/pre-commit` and `pre-push`, installed as `core.hooksPath` by the project's SessionStart hook, refuse every commit and push whose tree has no passing run, and run the loop first when it has none. Never bypass them (`--no-verify`, `commit -n`, another `core.hooksPath`); a PreToolUse hook refuses all three and stops an unchecked commit or push before it starts.
 
 ## 3. Strict Rust & Clippy Coding Rules (NEVER Violate)
 

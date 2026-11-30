@@ -15,8 +15,14 @@ PEP_SECRETS_DIR=/nonexistent docker compose config --quiet
 cargo test --release --test rv5_attacks -- --ignored --nocapture --test-threads=1
 ```
 
-## Run it unattended
-Write a script that runs each step and records `name exit N` in a summary file, and run it in the background. The summary is what you wait on (FG-6). A full pass takes about 10 minutes on this machine.
+## Run it, and the gate
+`scripts/loop.sh` runs the eight in order, every one even after a failure, prints `loop N/8 ok|FAILED` with seconds, and logs to `.git/pep-loop/<tree>.log`. A pass is stamped in `.git/pep-loop/<tree>.ok`, keyed by the git tree id of what was tested, so the same content is never tested twice. Run it in the background and wait on its exit (FG-6). A pass with warm caches takes about 4 minutes, and a cold one about 10.
+
+- `scripts/loop.sh`: the working tree.
+- `scripts/loop.sh --tree $(git write-tree)`: only what is staged, exported on its own. Use it when committing a subset.
+- `scripts/loop.sh --tree HEAD`: a commit, before pushing it.
+
+Every commit and push is gated. `.githooks/pre-commit` refuses a commit whose staged tree has no stamp, and `.githooks/pre-push` refuses a push whose tip tree has none; each runs the loop first if needed. The project's SessionStart hook sets `core.hooksPath` to `.githooks`. `.claude/hooks/loop_guard.py` refuses `--no-verify`, `commit -n` and any other `core.hooksPath`, and stops an unchecked commit or push before it starts, because the hook's loop would outlast a Bash call's timeout.
 
 ## When a step fails
 | Step | Usual cause |
