@@ -3,7 +3,7 @@
 **Tree:** PR #1, `week2/step7-engine` at `9467f16` (69 commits, 124 files over `main` at `8d24598`). The Windows clone at `/mnt/c/.../agent-authority-fabric` is on `main` and holds none of the Week 2 build, so it was not the review target.
 **Date:** 2026-11-29.
 **Stance:** a skeptical CTO who assumes every green check is lying until shown otherwise. The code I wrote in earlier sessions (R1 (c), the pools, `warm_threads`, the JWS check and the G3 boot-second probe) gets no discount.
-**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree (the "Fixed" section below). The other findings are open.
+**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree. R-04 (the G4 record) and R-06 (R1 (c) recorded as a trade-off) were fixed the same day. All five are in the "Fixed" section below. The other findings are open.
 **Method:** five rounds, one lens each. PR #1 has the largest possible blast radius (all of Week 2), so it gets every round ([docs/team/review-protocol.md](../docs/team/review-protocol.md)). Two findings were proven with new tests in a scratch copy of the tree (Appendix A); the rest cite the code.
 
 ## Verdict
@@ -136,6 +136,8 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-01 | `Journal::open` truncates only a torn tail. A hole (a NUL with data after it) is first copied, fsynced, to `<journal>.hole-N`, and boot leaves the unsynced marker, so no episode starts until `resume`; if the copy or the marker fails, boot stops with the file untouched. Sequence numbers were not added: on ext4 and XFS a lost page reads as zeros, so the NUL test finds it, and the Week 3 SQLite journal replaces the format | `journal::tests::a_hole_is_kept_aside_and_holds_episodes_until_resume`, `a_hole_that_cannot_be_kept_stops_boot_with_the_journal_untouched` |
 | R-02 | `resume` commits `Resumed` first, then removes the marker; a failure at either step keeps the hold and the marker | `registry::tests::a_resume_the_journal_refuses_keeps_the_marker_and_the_hold` |
 | R-03 | `config::load` refuses an agent uid equal to the operator's or the broker's, and boot refuses one equal to the PEP's own, unless the config sets `"test_shared_uids": true` (the e2e and RV5 worlds, and the D2 spike's runner, do) | `config::tests::an_agent_never_shares_a_uid_with_the_operator_or_the_broker` |
+| R-04 | `reports/G4 runs.jsonl` records every block: the official ones (11 blocks, 71 of 110 runs met, two of them never committed before) and the 13 diagnostic ones. `compose/latency.py` appends each block, stopped ones included, and renders the report's "Every block" table and an all-blocks line from it. A diagnostic block no longer overwrites the committed report, and `gate1.py`'s G4 row states the all-blocks record (`a47ef29`) | `python3 compose/latency.py --history` re-renders the same report from the ledger |
+| R-06 | `WEEK2_PLAN.md` Risks records R1 (c) as an invariant moved to meet G4: what can be lost, what keeps it closed, and the residual risk (no reconcile tool yet). The R1 decision points to it | Documentation; nothing to test |
 
 ## Fix plan, in order
 
@@ -144,7 +146,6 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-01 | S2 | At boot, truncate only a tail that is a partial last line followed by zeros. If any non-zero byte follows the first NUL, copy the file aside (`journal.jsonl.hole-<boot_id>`), hold until `resume`, and say so. Add a sequence number to every record, so replay can see a gap. |
 | R-02 | S3 | Commit `Resumed`, then remove the marker. A marker that outlives a `Resumed` holds again. |
 | R-03 | S2 | Refuse to start when the agent's uid or gid equals the operator's or the broker's, unless the config explicitly says `"test_shared_uids": true`; e2e sets it. |
-| R-04 | S2 | Being done in a separate session. Make `latency.py` append every official block (tree, date, environment, per-run results) to a committed ledger, `reports/G4 runs.jsonl`, and render the history from that ledger. Correct `results.md:26`. |
 | R-05 | S2 | Build Compose-level sabotage for C-NET, C-PROC, C-FWD, C-CTL and C-EPI. Until then, report G1 as "63 held, 30 proven able to fail". |
 | R-11 | S3 | Count distinct inputs per class, require at least 10 distinct per class, and report distinct and total side by side. |
 | R-07, R-08, R-09, R-10, R-12, R-13, R-14, R-15 | S3, S4 | In any order, each with a test that fails before the fix. |

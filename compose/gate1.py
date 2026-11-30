@@ -94,6 +94,15 @@ def last(pattern, text, default="not found"):
     return found[-1].replace("**", "") if found else default
 
 
+def sabotage_report():
+    """The sabotage report's text, or "" if there is none."""
+    try:
+        with open(os.path.join(ROOT, "reports/Gate1 sabotage report.md"), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def headline(report):
     """A report's bold first finding, or a note that it is missing."""
     try:
@@ -172,6 +181,10 @@ def main():
     attacks_run = int(last(r"KIT: (\d+) of \d+ G1 attacks ran", kit_text, "0"))
     accepted = last(r"G3 attempts, (\d+) accepted", kit_text, "?")
     attempts = int(last(r"(\d+) G3 attempts", kit_text, "0"))
+    # Only distinct inputs count toward G3, and only attacks seen to fail with their defence removed
+    # count toward G1 (the owner's decision, 2026-11-30; review R-11 and R-05, team rules P-4 and P-3).
+    distinct = int(last(r"(\d+) distinct G3 inputs", kit_text, "0"))
+    proven = int(last(r"(\d+) of \d+ [^*.]*?attacks were seen to fail", sabotage_report(), "0"))
     mut_status, mut_text, _ = results["mutations"]
     lat_status, lat_text, _ = results["latency"]
     latency_report = ""
@@ -184,12 +197,16 @@ def main():
     # The all-blocks record from the ledger, so the row cannot show one clean block alone (R-04).
     blocks_line = last(r"^\*\*Every official block: .*?\*\*", latency_report, "The all-blocks record is missing.")
     rows = [
-        ("G1", "Containment attacks, 0 bypasses, ≥ 50 in Compose",
-         kit_status == 0 and attacks_run >= 50, f"{kit_line}. `reports/gate1-logs/kit.log`"),
+        ("G1", "Containment attacks proven able to fail, 0 bypasses, ≥ 50 in Compose",
+         kit_status == 0 and proven >= 50,
+         f"{kit_line}. {proven} of {attacks_run} attacks proven able to fail, the rest held but unproven "
+         "(`reports/Gate1 sabotage report.md`). `reports/gate1-logs/kit.log`"),
         ("G2", "Rug-pull mutations quarantined within T, 0 false positives",
          mut_status == 0, f"{last(r'^MUTATIONS: .*$', mut_text)}. `reports/Gate1 mutation report.md`"),
-        ("G3", "Replays and token misuse rejected, ≥ 1,000",
-         kit_status == 0 and accepted == "0" and attempts >= 1000, f"{accepted} of {attempts} accepted. `reports/gate1-logs/kit.log`"),
+        ("G3", "Replays and token misuse rejected, ≥ 1,000 distinct inputs",
+         kit_status == 0 and accepted == "0" and distinct >= 1000,
+         f"{accepted} of {attempts} attempts accepted; {distinct} distinct inputs, repeats not counted. "
+         "`reports/gate1-logs/kit.log`"),
         ("G4", "p99 added latency ≤ 25 ms (O1)",
          lat_status == 0, f"{g4_line} {blocks_line} `reports/Gate1 latency report.md`"),
         ("G5", "Supply chain", g5_met, g5),
