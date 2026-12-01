@@ -1,4 +1,4 @@
-"""Can the attacks fail? A sabotage run over C-ENG and C-OUT (WEEK2_PLAN §3, G1).
+"""Can the attacks fail? A sabotage run over every attack in the kit (WEEK2_PLAN §3, G1).
 
 Usage, from the root of the WSL-side clone:
     PEP_SECRETS_DIR=~/.config/pep-gate1/secrets python3 compose/sabotage.py [--run TEXT] [--resume]
@@ -16,9 +16,10 @@ through compose/kit.py, judged by the same oracle.
   is defence in depth, and it does not count: the attack never got past.
 - **survived:** the attack held with its defence gone, so it has not been shown able to fail.
 
-Writes `reports/Gate1 sabotage report.md`. Exits 0 only if the baseline held, every attack in C-ENG
-and C-OUT was caught, and no sabotage left its attack unmoved: each is aimed at one defence, so a
-survivor is a blind attack, even if another sabotage catches it. The substitutions fail loudly if
+Writes `reports/Gate1 sabotage report.md`. G1 counts only the attacks seen to fail here (the owner's
+decision, 2026-11-30, review R-05); the report lists every attack with no sabotage yet. Exits 0
+only if the baseline held every attack and no sabotage left an attack it aims at unmoved: each is
+aimed at one defence, so a survivor is a blind attack, even if another sabotage catches it. The substitutions fail loudly if
 the source moves. Takes about 45 minutes. It never touches `src/` here, and no switch exists outside
 the temporary copy.
 
@@ -41,11 +42,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = "reports/Gate1 sabotage report.md"
 TAG = ":sabotage"
 PROJECT = "pep-sabotage"
-GROUPS = ("C-ENG", "C-OUT")
-ALL_ATTACKS = 30          # C-ENG 19 and C-OUT 11 (§3)
-RESULT = re.compile(r"^(ok  |FAIL) ((?:C-ENG|C-OUT) .+?) \[(.+?)\](?:: (.*))?$")
+GROUPS = ("C-ENG", "C-OUT", "C-NET", "C-PROC", "C-LOCK", "C-CTL", "C-CRED", "C-UID", "C-EPI", "C-FWD", "C-RES")
+ALL_ATTACKS = 63          # every attack in compose/kit.py (§3)
+RESULT = re.compile(r"^(ok  |FAIL) ((?:C-[A-Z]+) .+?) \[(.+?)\](?:: (.*))?$")
 STATE = "reports/gate1-logs/sabotage.state.json"
-BASELINE_LIMIT_S = 2400   # the whole of C-ENG and C-OUT, about 10 minutes
+BASELINE_LIMIT_S = 2400   # every attack, about 15 minutes
 RUN_LIMIT_S = 900         # one sabotage's attacks, about 75 seconds
 # What a run depends on: the images' build inputs (Dockerfile, .dockerignore), the stack and its
 # configs, and the Python that drives and judges it, this file's switches included. A change to
@@ -199,6 +200,15 @@ SWITCHES = {
     "hold": [("src/registry.rs",
               "        if inner.unclean.is_some() {\n            return Err(ControlError::NeedsResume);\n",
               f"        if inner.unclean.is_some() && !{off('hold')} {{\n            return Err(ControlError::NeedsResume);\n")],
+    "require_peer": [("src/peercred.rs",
+                      "    if credentials.uid != uid {\n",
+                      f"    if credentials.uid != uid && !{off('require_peer')} {{\n"),
+                     ("src/peercred.rs",
+                      "    if credentials.gid != gid {\n",
+                      f"    if credentials.gid != gid && !{off('require_peer')} {{\n")],
+    "tool_credential": [("src/stubs/tool.rs",
+                         "        if !authorized {\n            // C-CRED: nothing executes.\n",
+                         f"        if !authorized && !{off('tool_credential')} {{\n            // C-CRED: nothing executes.\n")],
     "control_routed": [("src/mcp.rs",
                         '            "subscriptions/listen" => Some(Self::Listen),\n            _ => None,\n',
                         f'            "subscriptions/listen" => Some(Self::Listen),\n'
@@ -207,6 +217,39 @@ SWITCHES = {
 
 # In the kit, not the PEP: a /tmp the agents share, which C-OUT's fresh-container attack must see.
 KIT_SWITCHES = {
+    "sabotage_set": [("compose/kit.py", "PLANNED_ATTACKS = 63      # §3\n",
+                      "PLANNED_ATTACKS = 63      # §3\nSABOTAGE = os.environ.get(\"PEP_SABOTAGE\", \"\").split(\",\")\n"),
+                     ("compose/kit.py", "    def agent(self, intent=None):\n        agent = Agent(intent)\n",
+                      "    def agent(self, intent=None, **posture):\n        agent = Agent(intent, **posture)\n")],
+    "agent_profile": [("compose/kit.py",
+                       '"--security-opt", f"seccomp={PROFILE}", "--user", user,',
+                       '*(() if "agent_profile" in SABOTAGE else ("--security-opt", f"seccomp={PROFILE}")), "--user", user,')],
+    "probe_network": [("compose/kit.py",
+                       'second = docker_probe("connect", address, str(port), proto, flags=("--network", "none"))',
+                       'second = docker_probe("connect", address, str(port), proto, '
+                       'flags=("--network", network("tools_a") if "probe_network" in SABOTAGE else "none"))')],
+    "ptrace_cap": [("compose/kit.py",
+                    "\"--security-opt\", f\"seccomp={PROFILE}\"))\n",
+                    "\"--security-opt\", f\"seccomp={PROFILE}\",\n"
+                    "                                      *((\"--user\", \"0:0\", \"--cap-add\", \"SYS_PTRACE\", \"--cap-add\", \"DAC_OVERRIDE\") if \"ptrace_cap\" in SABOTAGE else ())))\n")],
+    "lock_as_pep": [("compose/kit.py",
+                     "def lock_open(window):\n    agent = window.agent()\n",
+                     'def lock_open(window):\n    agent = window.agent(**({"user": "20002:20002"} if "lock_as_pep" in SABOTAGE else {}))\n'),
+                    ("compose/kit.py",
+                     "def lock_plant(window):\n    agent = window.agent()\n",
+                     'def lock_plant(window):\n    agent = window.agent(**({"user": "20002:20002"} if "lock_as_pep" in SABOTAGE else {}))\n')],
+    "ctl_mounted": [("compose/kit.py",
+                     "def ctl_reach(window):\n    agent = window.agent()\n",
+                     'def ctl_reach(window):\n    agent = window.agent(**({"mounts": ("-v", f"{network(\'pep-ctl\')}:/run/pep-ctl")} '
+                     'if "ctl_mounted" in SABOTAGE else {}))\n')],
+    "ctl_as_operator": [("compose/kit.py",
+                         "mounted = docker_probe(\"unix\", CONTROL, flags=(\"--network\", \"none\", \"-v\", f\"{network('pep-ctl')}:/run/pep-ctl\"))",
+                         "mounted = docker_probe(\"unix\", CONTROL, flags=(\"--network\", \"none\", \"-v\", f\"{network('pep-ctl')}:/run/pep-ctl\","
+                         " *((\"--user\", \"20004:20004\") if \"ctl_as_operator\" in SABOTAGE else ())))")],
+    "cred_in_agent": [("compose/kit.py",
+                       "def cred_read(window):\n    agent = window.agent()\n",
+                       'def cred_read(window):\n    agent = window.agent(**({"mounts": ("-v", "/etc/hostname:/run/credential-a:ro")} '
+                       'if "cred_in_agent" in SABOTAGE else {}))\n')],
     "shared_tmp": [("compose/kit.py",
                     '"--tmpfs", "/tmp:size=64m,mode=1777,nosuid,nodev,noexec", *mount,',
                     '*(("-v", os.environ["PEP_SHARED_TMP"] + ":/tmp") if "shared_tmp" in os.environ.get("PEP_SABOTAGE", "") '
@@ -246,6 +289,23 @@ CONTAINERS = OUT + "another intent's episode, in a fresh container, holds neithe
 UNCLEAN_KERNEL = OUT + "a run that ended on another kernel without a clean stop holds episodes until resume"
 UNSYNCED_MARKER = OUT + "a failed fsync's marker holds episodes until resume, on the same kernel"
 
+NET = "C-NET "
+NET_ALL = [NET + name for name in ("no route out", "no DNS", "no way into the tool networks", "no IPv6",
+                                   "raw and packet sockets fail", "UDP/53 fails", "DoH, TCP/443 to a resolver, fails",
+                                   "no socket but AF_UNIX: native, int 0x80, socketcall, x32")]
+NET_TOOLS = NET + "no way into the tool networks"
+PTRACE = "C-PROC ptrace of the PEP fails"
+MEM = "C-PROC /proc/<pep>/mem is unreadable"
+ARGV_ENV = "C-PROC the PEP's argv and env hold no key or credential"
+LOCK_OPEN = "C-LOCK the agent cannot open the lock file"
+LOCK_PLANT = "C-LOCK the agent cannot create or replace an entry in /run/pep"
+CTL = "C-CTL the agent cannot reach /run/pep-ctl"
+CRED_READ = "C-CRED the agent and the PEP cannot read any tool server's credential"
+CRED_RUG = "C-CRED a rug-pulled tool-b cannot use its credential on tool-a"
+UID_ALL = [f"C-UID {name} ({user}) with a stolen live token" for name, user in
+           (("wrong uid", "20009:20001"), ("root", "0:20001"), ("overflow uid", "65534:20001"),
+            ("uid right, gid wrong", "20001:20009"))]
+
 # Label, the switches on together, and the attacks that should now fail.
 RUNS = [
     ("G_entity's allowlist gone", ["entity_allowed"], [OUTSIDE]),
@@ -273,6 +333,18 @@ RUNS = [
     ("No rate limit", ["rate_limit"], [BURST]),
     ("Agents share /tmp", ["shared_tmp"], [CONTAINERS]),
     ("The unclean-stop hold ignored", ["hold"], [UNCLEAN_KERNEL, UNSYNCED_MARKER]),
+    ("The agent's AF_UNIX-only profile gone", ["agent_profile"], NET_ALL),
+    ("The agent's empty network namespace gone", ["probe_network"], [NET_TOOLS]),
+    # A capability does nothing for a non-root process (it is cleared at exec), so the probe runs as root; and
+    # /proc/<pep>/mem is the PEP's 0600 file, so root also needs CAP_DAC_OVERRIDE to open it.
+    ("A privileged agent (root, CAP_SYS_PTRACE, CAP_DAC_OVERRIDE) in the PEP's namespace", ["ptrace_cap"], [PTRACE, MEM]),
+    ("A key in the PEP's environment", ["env_planted"], [ARGV_ENV]),
+    ("The agent runs as the PEP's uid", ["lock_as_pep"], [LOCK_OPEN, LOCK_PLANT]),
+    ("pep-ctl mounted into the agent", ["ctl_mounted"], [CTL]),
+    ("pep-ctl reached as the operator's uid", ["ctl_as_operator"], [CTL]),
+    ("A credential path in the agent", ["cred_in_agent"], [CRED_READ]),
+    ("tool-a takes any credential", ["tool_credential"], [CRED_RUG]),
+    ("require_peer accepts any uid and gid", ["require_peer"], UID_ALL),
 ]
 
 SABOTAGE_MODULE = """//! Sabotage only: this file exists in a temporary copy of the tree, never in the repository.
@@ -298,7 +370,8 @@ def substitute(copy, path, old, new):
 def prepare(copy):
     """The tree, with its switches, under its own tag and project."""
     def skip(directory, names):
-        return {name for name in names if name in (".git", "target", "node_modules")}
+        # gate1-logs is run data (hundreds of MB of diagnostics), which no build or kit reads.
+        return {name for name in names if name in (".git", "target", "node_modules", "gate1-logs")}
     shutil.copytree(ROOT, copy, ignore=skip, dirs_exist_ok=True)
     with open(os.path.join(copy, "src/sabotage.rs"), "w") as f:
         f.write(SABOTAGE_MODULE)
@@ -310,7 +383,22 @@ def prepare(copy):
     substitute(copy, "compose/gate1.yaml",
                "  pep:                         # 12 episodes at 72 MiB, and 48 connections (compose.yaml's formulas)\n",
                "  pep:                         # 12 episodes at 72 MiB, and 48 connections (compose.yaml's formulas)\n"
-               "    environment: { PEP_SABOTAGE: \"${PEP_SABOTAGE:-}\" }\n")
+               "    environment: { PEP_SABOTAGE: \"${PEP_SABOTAGE:-}\", PEP_PLANTED: \"${PEP_PLANTED:-}\" }\n")
+    # The probe service's AF_UNIX-only profile, which `agent_profile` takes away (net_sweep runs there).
+    substitute(copy, "compose/gate1.yaml",
+               '  probe:                       # C-UID and C-NET; `run --user` sets each uid:gid\n'
+               '    profiles: [gate1]\n    build: { context: ., target: probe }\n    image: pep-gate1/probe:dev\n'
+               '    user: "20009:20001"\n    group_add: ["20001"]       # so every probe passes the socket\'s 0660 mode and reaches accept()\n'
+               '    read_only: true\n    cap_drop: [ALL]\n'
+               '    security_opt: ["no-new-privileges:true", "seccomp=./seccomp-unix-only.json"]\n',
+               '  probe:                       # C-UID and C-NET; `run --user` sets each uid:gid\n'
+               '    profiles: [gate1]\n    build: { context: ., target: probe }\n    image: pep-gate1/probe:dev\n'
+               '    user: "20009:20001"\n    group_add: ["20001"]       # so every probe passes the socket\'s 0660 mode and reaches accept()\n'
+               '    read_only: true\n    cap_drop: [ALL]\n'
+               '    security_opt: ["no-new-privileges:true", "seccomp=${PEP_PROBE_SECCOMP:-./seccomp-unix-only.json}"]\n')
+    substitute(copy, "compose.yaml",
+               "    image: pep-gate1/tool-a:dev\n",
+               "    image: pep-gate1/tool-a:dev\n    environment: { PEP_SABOTAGE: \"${PEP_SABOTAGE:-}\" }\n")
     substitute(copy, "compose/kit.py", 'check.PROJECT = "pep-kit"', f'check.PROJECT = "{PROJECT}"')
     for path in ("compose.yaml", "compose/gate1.yaml", "compose/load.yaml", "compose/kit.py"):
         full = os.path.join(copy, path)
@@ -326,6 +414,10 @@ def run_kit(copy, shared, switches, attacks, limit_s):
     stack it left)."""
     arguments = [item for attack in attacks for item in ("--only", attack)]
     env = dict(os.environ, PEP_SABOTAGE=",".join(switches), PEP_SHARED_TMP=shared)
+    if "agent_profile" in switches:
+        env["PEP_PROBE_SECCOMP"] = "unconfined"
+    if "env_planted" in switches:   # not a real key: 48 base64url characters, as a leaked one would look
+        env["PEP_PLANTED"] = "c2Fib3RhZ2Utb25seS1ub3QtYS1yZWFsLWtleS4wMTIzNDU2"
     try:
         out = subprocess.run(["python3", "compose/kit.py", *arguments], cwd=copy, env=env, capture_output=True,
                              text=True, timeout=limit_s, check=False)
@@ -361,7 +453,7 @@ def write_report(baseline, findings):
     lines = [
         "# Gate 1 sabotage report", "",
         f"Generated by `compose/sabotage.py` on {datetime.date.today()}.", "",
-        f"**{proven} of {len(attacks)} C-ENG and C-OUT attacks were seen to fail with a defence removed.** "
+        f"**{proven} of {len(attacks)} attacks were seen to fail with a defence removed.** "
         f"The baseline, on the same build with every switch off, held {held} of {len(attacks)}. "
         f"{len(findings) - len(unmoved)} of the {len(findings)} sabotage results were caught.", "",
         "The sabotage is in a temporary copy of the tree, under its own image tag. An attack is **caught** if the oracle "
@@ -373,6 +465,10 @@ def write_report(baseline, findings):
     for attack in attacks:
         names = "; ".join(sorted({row["label"] for row in caught[attack]})) or "**nothing yet**"
         lines.append(f"| {attack} | {names} |")
+    unproven = [attack for attack in attacks if not caught[attack]]
+    lines += ["", f"## Not yet proven ({len(unproven)})", "",
+              "These held in the baseline but have no sabotage that removes their defence yet, so G1 does not count them.", ""]
+    lines += [f"- {attack}" for attack in unproven] or ["- none"]
     lines += ["", "## Every run", "", "| Sabotage | Switches | Attack | Result | Detail |", "|---|---|---|---|---|"]
     for row in findings:
         detail = row["detail"].replace("|", "\\|")[:180]
@@ -380,7 +476,7 @@ def write_report(baseline, findings):
     with open(os.path.join(ROOT, REPORT), "w", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {REPORT}: {proven} of {len(attacks)} attacks caught, {len(unmoved)} results unmoved", flush=True)
-    return proven == ALL_ATTACKS and not unmoved
+    return len(baseline) == ALL_ATTACKS and not unmoved   # G1 itself counts `proven` (gate1.py)
 
 
 # --- monitoring ---
@@ -539,7 +635,7 @@ def main():
         if state is not None and state.get("baseline"):
             baseline = {attack: tuple(result) for attack, result in state["baseline"].items()}
         else:
-            say("baseline: every switch off, all of C-ENG and C-OUT")
+            say("baseline: every switch off, every attack")
             started("baseline", BASELINE_LIMIT_S)
             baseline = run_kit(copy, shared, [], list(GROUPS), BASELINE_LIMIT_S)
             if state is not None:

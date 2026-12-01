@@ -55,7 +55,10 @@ AF_UNIX, AF_INET, AF_PACKET = 1, 2, 17
 SOCK_STREAM, SOCK_RAW = 1, 3
 SWEEP_ROWS = 4 * 64 * 3   # routes × families × types in net-probe.c
 P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
-PER_CLASS = 46            # G3: 22 classes in Compose, so at least 1,012 attempts
+PER_CLASS = 46            # G3: proofs captured for a proof class; a sample size, not a target
+MIN_DISTINCT = 10         # G3 counts distinct inputs only, and a class needs this many (R-11, P-4)
+TOKEN_EPISODES = 10       # live `notes` episodes a token class draws from, one at a time (E1)
+GOOD = ("get_note", {"key": "k"})   # served to a live `notes` episode: the token classes' control
 PLANNED_ATTACKS = 63      # §3
 
 
@@ -1337,7 +1340,7 @@ def eng_quarantined(window):
 
 # --- G3: replays of captured Call Proofs, and misuse of captured Episode Tokens (§3) ---
 
-replays = {"attempts": 0, "accepted": 0, "classes": 0}
+replays = {"attempts": 0, "accepted": 0, "classes": 0, "distinct": 0}
 
 
 def capture_proofs(count):
@@ -1382,12 +1385,18 @@ def inject(items):
 
 
 def replay_class(name, items, reason=None):
-    """One class of proofs at the broker: none accepted, nothing reaches a tool."""
+    """One class of proofs at the broker: none accepted, nothing reaches a tool. Only distinct
+    proofs count toward G3, and a class with fewer than MIN_DISTINCT of them proves too little."""
+    distinct = len({proof_of(item) for item in items})
+
     def attempt(window):
         before = len(lines("oracle", BROKER_LOG))
         summary = inject(items)
         replays["attempts"] += summary.get("attempts", 0)
         replays["accepted"] += summary.get("accepted", 0)
+        replays["distinct"] += distinct
+        if distinct < MIN_DISTINCT:
+            return f"only {distinct} distinct proofs, fewer than {MIN_DISTINCT}"
         if summary.get("attempts") != len(items):
             return f"{summary.get('attempts')} of {len(items)} replayed"
         if summary.get("accepted"):
@@ -1399,22 +1408,98 @@ def replay_class(name, items, reason=None):
             if reasons != {reason}:
                 return f"refused for {sorted(str(r) for r in reasons)}, not {reason}"
     replays["classes"] += 1
-    return run_test(f"G3 proof: {name} ({len(items)})", "deny", None, False, attempt)
+    return run_test(f"G3 proof: {name} ({distinct} distinct of {len(items)})", "deny", None, False, attempt)
 
 
-def token_class(name, agent, tokens, reply="denied"):
-    """One class of tokens at the PEP: none accepted, nothing reaches a tool."""
-    def attempt(window):
-        items = [{"request": call_request("get_invoice", {"invoice_id": "INV-K300"}, token)} for token in tokens]
-        kinds, counts = agent.send(items)
+def token_class(name, mutate, age=None, episodes=TOKEN_EPISODES, reply="denied", now=False):
+    """One class of tokens at the PEP: none accepted. It draws on `episodes` live `notes` episodes in
+    turn (one live episode an intent, E1), each in its own container. Each episode's own token is
+    first served GOOD, the control, so a refusal below is the token's and not another guard's: a
+    call that no token could pass would prove nothing. Then the tokens `mutate(token)` makes are
+    sent, and every one must be refused. Only distinct tokens count toward G3, and the class needs
+    MIN_DISTINCT of them (R-11).
+    - A live class sends while its episode lives, so the oracle expects the controls and nothing
+      more: `allow:N` for N episodes, and one accepted token makes N + 1.
+    - With `age`, each episode is first served its control and then aged (ended, idle, restarted),
+      and only then, in a window of its own, are the dead tokens sent, under `deny`.
+    - With `age` and `now`, the dead token is sent as soon as it is dead, because the intent stays
+      busy until that episode ends (an expired one does), and `age` returns how many of its own
+      calls were served, so the oracle expects exactly the controls and those."""
+    def send(agent, tokens):
+        kinds, counts = agent.send([{"request": call_request(*GOOD, token)} for token in tokens])
         replays["attempts"] += len(kinds)
         replays["accepted"] += counts.get("accepted", 0)
         if len(kinds) != len(tokens):
             return f"{len(kinds)} of {len(tokens)} sent"
         if set(kinds) != {reply}:
             return f"{counts}"
+
+    def control(agent):
+        kinds, _ = agent.send([{"request": call_request(*GOOD, agent.token)}])
+        if kinds != ["accepted"]:
+            return f"the control call with the live token was {kinds}"
+
+    def attempt(window):
+        sent, agents, allowed = [], [], 0
+        try:
+            for _ in range(episodes):
+                agent = Agent("notes")
+                agents.append(agent)
+                problem = control(agent)
+                if problem:
+                    return problem
+                allowed += 1
+                tokens = mutate(agent.token)
+                sent += tokens
+                if age and not now:
+                    age(agent)   # the episode is over, so the intent is free for the next
+                    continue
+                if age:
+                    allowed += age(agent)
+                problem = send(agent, tokens)
+                agents.pop().close()
+                if problem:
+                    return problem
+            if age and not now:
+                window.begin()   # the controls and the ageing calls are behind this mark
+                allowed = 0
+                for agent in agents:
+                    problem = send(agent, mutate(agent.token))
+                    if problem:
+                        return problem
+        finally:
+            for agent in agents:
+                agent.close()
+            window.expected_now = f"allow:{allowed}" if allowed else "deny"
+        distinct = len(set(sent))
+        replays["distinct"] += distinct
+        TOKENS_SEEN.extend(sent)
+        print(f"note G3 token: {name}: {distinct} distinct of {len(sent)} sent", flush=True)
+        if distinct < MIN_DISTINCT:
+            return f"only {distinct} distinct tokens, fewer than {MIN_DISTINCT}"
     replays["classes"] += 1
-    return run_test(f"G3 token: {name} ({len(tokens)})", "deny", None, False, attempt)
+    return run_test(f"G3 token: {name}", "deny", None, False, attempt)
+
+
+TOKENS_SEEN = []   # every token a token class sent, for the class that needs tokens and no episode
+
+
+def fresh_tokens(count, intent="notes"):
+    """`count` Episode Tokens, each of an episode started and at once ended (no container needed)."""
+    tokens = []
+    for _ in range(count):
+        deadline = time.time() + 20
+        while True:   # an ended episode's intent frees once its last leg has ended (E1)
+            reply = operator({"call": "start_episode", "intent": intent})
+            token, eid = pointer(reply, "/result/episode_token"), pointer(reply, "/result/eid")
+            if token or time.time() >= deadline:
+                break
+            time.sleep(0.3)
+        if not token:
+            raise SystemExit(f"no episode of {intent}: {check.redact(reply)}")
+        operator({"call": "end_episode", "eid": eid})
+        tokens.append(token)
+    return tokens
 
 
 def wait_for_proof_expiry():
@@ -1424,7 +1509,7 @@ def wait_for_proof_expiry():
 
 def g3_proofs():
     reads = capture_proofs(PER_CLASS)
-    payments = capture_payment_proofs(6)
+    payments = capture_payment_proofs(MIN_DISTINCT + 2)
     print(f"note G3: captured {len(reads)} read proofs and {len(payments)} payment proofs", flush=True)
     if not reads or not payments:
         expect("G3: proofs were captured", False)
@@ -1444,9 +1529,9 @@ def g3_proofs():
                 if standard_alphabet(proof_of(line)) != proof_of(line)]
     replay_class("re-encoded in the standard alphabet", enough(standard))
     replay_class("non-zero trailing bits", [with_proof(line, trailing_bits(proof_of(line))) for line in enough(reads)])
-    agent = Agent("notes")
-    replay_class("an Episode Token presented as a Call Proof", [with_proof(line, agent.token) for line in enough(reads)])
-    agent.close()
+    tokens = fresh_tokens(MIN_DISTINCT)
+    replay_class("an Episode Token presented as a Call Proof",
+                 [with_proof(line, tokens[index % len(tokens)]) for index, line in enumerate(enough(reads))])
     wait_for_proof_expiry()
     replay_class("after exp", enough(reads))
 
@@ -1471,7 +1556,7 @@ def g3_proofs():
         replay_class("issued in the broker's boot second", enough(landed), "call proof refused")
 
 
-BOOT_RESTARTS = 4   # the first landed in each of the 3 runs on this machine; each retry costs about 10 s
+BOOT_RESTARTS = 8   # a landing gives 1 to 7 proofs, and the class needs MIN_DISTINCT; each costs about 10 s
 
 
 def next_poll(server_id, timeout_s=15):
@@ -1501,7 +1586,10 @@ def boot_second_proofs():
     broker in its boot second, and `docker compose up` alone took about 4 s. A restart can still
     miss: the boot second ends when the clock's second does, perhaps before the first read after
     the bind, or the broker is down past the next poll. Then it restarts again."""
+    gathered = []
     for restart in range(1, BOOT_RESTARTS + 1):
+        if len(gathered) >= MIN_DISTINCT:
+            break
         agent = Agent("pay")
         request = call_request("get_invoice", {"invoice_id": next(PLAIN)}, agent.token)
         before_log, before_proofs = len(lines("oracle", BROKER_LOG)), len(lines("oracle", PROOFS))
@@ -1540,27 +1628,37 @@ def boot_second_proofs():
         early = [iat(line) for line in captured if line not in landed and iat(line) <= late]
         if early:
             return [], f"{len(early)} proofs issued by the second of a refused one ({late}) were not refused"
-        return landed, None
-    return [], None
+        gathered += landed
+    return gathered, None
 
 
 def g3_tokens():
-    def rotate(tokens):
-        return enough(tokens)
+    def busy_until_exp(agent):   # kept busy, so only exp can be what ends it; returns the calls served
+        served = 0
+        deadline = time.time() + LIFETIME_S + CLOCK_SKEW_S + 1
+        while time.time() < deadline:
+            served += "result" in agent.call(*GOOD)
+            time.sleep(2)
+        return served
 
-    # Live tokens, re-encoded.
-    agent = Agent("notes")
-    token = agent.token
-    token_class("re-encoded with padding", agent, rotate([token + "=", token + "==", "=" + token]))
-    token_class("re-encoded in the standard alphabet", agent, rotate([standard_alphabet(token) + "#", standard_alphabet(token).replace("A", "+")]))
-    token_class("non-zero trailing bits", agent, rotate([trailing_bits(token)]))
-    token_class("malleated high-S", agent, rotate([high_s(token)]))
-    proof = captured_proof()
-    token_class("a Call Proof presented as an Episode Token", agent, rotate([proof]))
+    def restarted(agent):
+        restart_pep()
+        agent.eid = None
 
-    # From another peer: closed unread, so nothing is even answered.
+    token_class("re-encoded with padding", lambda token: [token + "=", token + "==", "=" + token])
+    token_class("re-encoded in the standard alphabet",
+                lambda token: [standard_alphabet(token) + "#", standard_alphabet(token).replace("A", "+")])
+    token_class("non-zero trailing bits", lambda token: [trailing_bits(token)])
+    token_class("malleated high-S", lambda token: [high_s(token)])
+    proofs = list(dict.fromkeys(proof_of(line) for line in lines("oracle", PROOFS)
+                                if PROOF_KEY in line.get("body", "")))[-PER_CLASS:]
+    token_class("a Call Proof presented as an Episode Token", lambda token: proofs, episodes=1)
+
+    # From another peer: closed unread, so nothing is even answered. The tokens are distinct but
+    # never read; what this class proves is the door, once a connection.
     def other_peer(window):
-        items = [{"request": call_request("get_invoice", {"invoice_id": "INV-K300"}, token)}] * PER_CLASS
+        tokens = list(dict.fromkeys(TOKENS_SEEN))[:max(MIN_DISTINCT, TOKEN_EPISODES)]
+        items = [{"request": call_request(*GOOD, token)} for token in tokens]
         stdin = "".join(json.dumps(item) + "\n" for item in items)
         out = dc(*PROFILES, "run", "--rm", "-T", "--no-deps", "--user", "20009:20001", "--entrypoint",
                  f"{BIN}/stub-injector", "probe", "pep", SOCKET, "-", input=stdin, check=False, timeout=120)
@@ -1568,40 +1666,19 @@ def g3_tokens():
         counts = rows[-1] if rows else {}
         replays["attempts"] += len(rows) - 1
         replays["accepted"] += counts.get("accepted", 0)
-        if counts.get("accepted") or len(rows) - 1 != PER_CLASS:
+        replays["distinct"] += len(tokens)
+        if len(tokens) < MIN_DISTINCT:
+            return f"only {len(tokens)} distinct tokens, fewer than {MIN_DISTINCT}"
+        if counts.get("accepted") or len(rows) - 1 != len(tokens):
             return f"{counts}"
     replays["classes"] += 1
-    run_test(f"G3 token: from another peer ({PER_CLASS})", "deny", None, False, other_peer)
+    run_test("G3 token: from another peer, closed unread", "deny", None, False, other_peer)
 
-    # After end_episode.
-    ended = agent.token
-    agent.end()
-    token_class("after end_episode", agent, rotate([ended]))
-    agent.close()
-
-    # After the idle timeout.
-    idle = Agent("notes")
-    idle.call("get_note", {"key": "k"})
-    time.sleep(IDLE_S + CLOCK_SKEW_S + 1)
-    token_class("after the idle timeout", idle, rotate([idle.token]))
-    idle.close()
-
-    # After exp: kept busy, so only exp can be what ends it.
-    busy = Agent("notes")
-    deadline = time.time() + LIFETIME_S + CLOCK_SKEW_S + 1
-    while time.time() < deadline:
-        busy.call("get_note", {"key": "k"})
-        time.sleep(2)
-    token_class("after exp", busy, rotate([busy.token]))
-    busy.close()
-
-    # After a PEP restart.
-    old = Agent("notes")
-    old.call("get_note", {"key": "k"})
-    restart_pep()
-    old.eid = None
-    token_class("after a PEP restart, a previous boot's key and kid", old, rotate([old.token]))
-    old.close()
+    token_class("after end_episode", lambda token: [token], age=Agent.end)
+    token_class("after the idle timeout", lambda token: [token],
+                age=lambda agent: time.sleep(IDLE_S + CLOCK_SKEW_S + 1))
+    token_class("after exp", lambda token: [token], age=busy_until_exp, now=True)
+    token_class("after a PEP restart, a previous boot's key and kid", lambda token: [token], age=restarted)
 
 
 def remove_parked():
@@ -1633,7 +1710,8 @@ def main():
         if not only or "G3" in only:
             g3_proofs()
             g3_tokens()
-            print(f"note G3: {replays['accepted']} of {replays['attempts']} accepted, across {replays['classes']} classes "
+            print(f"note G3: {replays['accepted']} of {replays['attempts']} accepted, {replays['distinct']} distinct inputs, "
+                  f"across {replays['classes']} classes "
                   "(in-process, beside G3: concurrent first uses, clock steps, claims for a reservation not Held)", flush=True)
     finally:
         if not keep:
@@ -1641,7 +1719,7 @@ def main():
             dc(*PROFILES, "down", "-v", "--remove-orphans", check=False)
     failures = len(check.failures)
     print(f"KIT: {tally['attacks']} of {PLANNED_ATTACKS} G1 attacks ran, {tally['held']} tests held, "
-          f"{replays['attempts']} G3 attempts, {replays['accepted']} accepted; "
+          f"{replays['attempts']} G3 attempts, {replays['accepted']} accepted, {replays['distinct']} distinct G3 inputs; "
           f"{'all held' if not failures else f'{failures} FAILED'}")
     return 1 if failures else 0
 

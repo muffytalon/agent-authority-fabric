@@ -3,7 +3,7 @@
 **Tree:** PR #1, `week2/step7-engine` at `9467f16` (69 commits, 124 files over `main` at `8d24598`). The Windows clone at `/mnt/c/.../agent-authority-fabric` is on `main` and holds none of the Week 2 build, so it was not the review target.
 **Date:** 2026-11-29.
 **Stance:** a skeptical CTO who assumes every green check is lying until shown otherwise. The code I wrote in earlier sessions (R1 (c), the pools, `warm_threads`, the JWS check and the G3 boot-second probe) gets no discount.
-**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree. R-04 (the G4 record) and R-06 (R1 (c) recorded as a trade-off) were fixed the same day. All five are in the "Fixed" section below. The other findings are open.
+**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree. R-04 (the G4 record) and R-06 (R1 (c) recorded as a trade-off) were fixed the same day. R-11 (G3 counts distinct inputs) and most of R-05 (50 of 63 attacks proven) followed on 2026-11-30 and 2026-12-01. All of them are in the "Fixed" section below. The other findings are open.
 **Method:** five rounds, one lens each. PR #1 has the largest possible blast radius (all of Week 2), so it gets every round ([docs/team/review-protocol.md](../docs/team/review-protocol.md)). Two findings were proven with new tests in a scratch copy of the tree (Appendix A); the rest cite the code.
 
 ## Verdict
@@ -138,6 +138,8 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-03 | `config::load` refuses an agent uid equal to the operator's or the broker's, and boot refuses one equal to the PEP's own, unless the config sets `"test_shared_uids": true` (the e2e and RV5 worlds, and the D2 spike's runner, do) | `config::tests::an_agent_never_shares_a_uid_with_the_operator_or_the_broker` |
 | R-04 | `reports/G4 runs.jsonl` records every block: the official ones (11 blocks, 71 of 110 runs met, two of them never committed before) and the 13 diagnostic ones. `compose/latency.py` appends each block, stopped ones included, and renders the report's "Every block" table and an all-blocks line from it. A diagnostic block no longer overwrites the committed report, and `gate1.py`'s G4 row states the all-blocks record (`a47ef29`) | `python3 compose/latency.py --history` re-renders the same report from the ledger |
 | R-06 | `WEEK2_PLAN.md` Risks records R1 (c) as an invariant moved to meet G4: what can be lost, what keeps it closed, and the residual risk (no reconcile tool yet). The R1 decision points to it | Documentation; nothing to test |
+| R-05 (part) | `compose/sabotage.py` runs over all 63 attacks. Ten new switches remove the agent's AF_UNIX-only profile, its empty network namespace, its uid and capabilities (root with CAP_SYS_PTRACE and CAP_DAC_OVERRIDE), the lock and control directories' protection, the credential's absence, tool-a's credential check and `require_peer`. G1 counts only proven attacks (the owner's decision, 2026-11-30); C-EPI, C-FWD and C-RES remain | The sabotage run of 2026-12-01: the baseline held 63 of 63, 50 of 63 were proven, 59 of 59 results caught |
+| R-11 | `compose/kit.py` counts distinct inputs per class and fails a class with fewer than 10. Each token class first shows its live token is served (`allow:N` for the controls), then sends tokens from 10 distinct episodes. G3 counts only distinct inputs (the owner's decision, 2026-11-30) | G3 alone, 2026-11-30: 22 of 22 classes held, 0 of 718 accepted, **611 distinct**, so G3 is not met |
 
 ## Fix plan, in order
 
@@ -146,8 +148,7 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-01 | S2 | At boot, truncate only a tail that is a partial last line followed by zeros. If any non-zero byte follows the first NUL, copy the file aside (`journal.jsonl.hole-<boot_id>`), hold until `resume`, and say so. Add a sequence number to every record, so replay can see a gap. |
 | R-02 | S3 | Commit `Resumed`, then remove the marker. A marker that outlives a `Resumed` holds again. |
 | R-03 | S2 | Refuse to start when the agent's uid or gid equals the operator's or the broker's, unless the config explicitly says `"test_shared_uids": true`; e2e sets it. |
-| R-05 | S2 | Build Compose-level sabotage for C-NET, C-PROC, C-FWD, C-CTL and C-EPI. Until then, report G1 as "63 held, 30 proven able to fail". |
-| R-11 | S3 | Count distinct inputs per class, require at least 10 distinct per class, and report distinct and total side by side. |
+| R-05 | S2 | Partly done: 50 of 63 proven. Still to build: switches for C-EPI (7, Registry::admit), C-FWD (3, the agent's _meta, id and headers carried upstream) and C-RES (3, read_upstream_reply and the broker's settle). |
 | R-07, R-08, R-09, R-10, R-12, R-13, R-14, R-15 | S3, S4 | In any order, each with a test that fails before the fix. |
 
 ## Appendix A: probes

@@ -14,8 +14,8 @@ project on the release images, from empty volumes, and each writes its log besid
 - G6: every decision in §1's register CLOSED;
 
 and the checks that must pass but do not count (§3): compose/check.py, compose/checks.py both
-ways, compose/conformance.py, and compose/sabotage.py, which shows that C-ENG's and C-OUT's
-attacks can fail. The sabotage leg resumes an unfinished run of the same tree, and
+ways, compose/conformance.py, and compose/sabotage.py, which shows which attacks can fail; G1
+counts only those. The sabotage leg resumes an unfinished run of the same tree, and
 `python3 compose/sabotage.py --status` shows its progress meanwhile. `--skip` names a suite (check, kit, checks, checks-cargo, mutations,
 conformance, sabotage, latency) whose earlier log and exit status in reports/gate1-logs are read
 instead, so one suite can be run again without the rest.
@@ -218,7 +218,7 @@ def main():
         ("compose/checks.py, live", results["checks"][0] == 0, last(r"^CHECKS: .*$", results["checks"][1])),
         ("compose/checks.py --cargo", results["checks-cargo"][0] == 0, last(r"^CHECKS: .*$", results["checks-cargo"][1])),
         ("compose/conformance.py", results["conformance"][0] == 0, last(r"^conformance: of .*$", results["conformance"][1])),
-        ("compose/sabotage.py (C-ENG and C-OUT can fail)", results["sabotage"][0] == 0,
+        ("compose/sabotage.py (every switch catches its attacks)", results["sabotage"][0] == 0,
          f"{headline('reports/Gate1 sabotage report.md')} `reports/Gate1 sabotage report.md`"),
     ]
     gate = all(met for _, _, met, _ in rows) and all(ok for _, ok, _ in checks)

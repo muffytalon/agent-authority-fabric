@@ -1638,6 +1638,9 @@ networks:
     - R-01: under R1 (c) a crash could leave a hole (a NUL with records after it), and boot erased those records. Boot now copies such a file to `<journal>.hole-N`, fsynced, and leaves the unsynced marker, so the operator reads it before `resume`.
     - R-02: `resume` removed the marker before journaling its record, so a refused record left the hold only in memory. The record now comes first.
     - R-03: a config in which the agent shares a uid with the operator or the broker only drew a warning. It is now refused, as is an agent with the PEP's own uid, unless the config sets `test_shared_uids`, which only the test worlds do.
+  - **The owner's gate basis (2026-11-30): G1 counts proven attacks, G3 distinct inputs** (P-3, P-4; §0).
+    - R-05, the sabotage run of 2026-12-01: 50 of 63 attacks were proven able to fail, so G1 is met on that basis. C-EPI (7), C-FWD (3) and C-RES (3) have no switch yet.
+    - R-11, G3 alone on 2026-11-30: 0 of 718 attempts accepted, 611 distinct inputs. G3 is short of 1,000, so Gate 1 is not met. Raising it means more real proofs and tokens, or new classes, never variants of one input (P-4).
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**
