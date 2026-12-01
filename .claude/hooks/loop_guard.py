@@ -51,8 +51,14 @@ def main():
 
     for m in GIT_ANY.finditer(command):
         args = unquote(m.group(1))
-        if "core.hooksPath" in args and not re.search(r"core\.hooksPath(?:\s+|=)\.githooks\b", args):
+        if "core.hooksPath" not in args:
+            continue
+        value = re.search(r"core\.hooksPath(?:=|\s+)(?!-)(\S+)", args)
+        reads = re.search(r"(?:^|\s)(?:--get(?:-all|-regexp)?|--list|-l|--show-origin)(?=\s|$)", args)
+        if re.search(r"--(?:unset|unset-all|remove-section)\b", args) or (value and value.group(1) != ".githooks"):
             block("this command changes core.hooksPath. The pre-commit and pre-push hooks in .githooks must stay installed.")
+        if not value and not reads and "-c" in args.split():
+            block("this command overrides core.hooksPath. The pre-commit and pre-push hooks in .githooks must stay installed.")
 
     verbs = [(m.group(2), unquote(m.group(1) + " " + m.group(3))) for m in GIT_VERB.finditer(command)]
     if not verbs:
