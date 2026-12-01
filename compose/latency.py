@@ -279,6 +279,8 @@ def record(runs, complete):
     entry = dict(
         date=datetime.date.today().isoformat(), kind="diagnostic" if switches() else "official", tree=tree(),
         committed_in=None, source="compose/latency.py", switches=switches(), complete=complete, planned_runs=RUNS,
+        # What changed in the environment since the last block (workflow, "Gate runs"), if anything.
+        note=os.environ.get("PEP_LOAD_NOTE", ""),
         runs=[dict(run=number, p99_ms=round(each["p99_ms"], 2) if math.isfinite(each["p99_ms"]) else None,
                    met=each["passed"], succeeded=len(each["result"]["gate"]), count=each["result"]["count"],
                    failed=each["result"]["failed"])

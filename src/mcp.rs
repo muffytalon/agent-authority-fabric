@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::engine::EPISODE_META_KEY;
 use crate::forward::PROTOCOL_VERSION;
 use crate::http::{self, RequestHead, Status};
-use crate::jcs::{self, JcsObject, JcsString, JcsValue};
+use crate::jcs::{self, JcsObject, JcsString, JcsValue, ObjectWriter};
 
 /// `_meta` key of the request's protocol version.
 pub const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -141,12 +141,12 @@ impl AgentRequest {
     /// then keys the call by [`engine_call_id`] of `pep_id`.
     #[must_use]
     pub fn engine_request(&self, pep_id: &str) -> Vec<u8> {
-        let mut out = br#"{"id":"#.to_vec();
-        out.extend_from_slice(&JcsValue::string(pep_id).to_canonical_bytes());
-        out.extend_from_slice(br#","jsonrpc":"2.0","method":"tools/call","params":"#);
-        out.extend_from_slice(&JcsValue::Object(self.params.clone()).to_canonical_bytes());
-        out.push(b'}');
-        out
+        ObjectWriter::begin()
+            .string("id", pep_id)
+            .string("jsonrpc", "2.0")
+            .string("method", "tools/call")
+            .object("params", &self.params)
+            .finish()
     }
 }
 
@@ -404,41 +404,49 @@ pub fn engine_call_id(pep_id: &str) -> String {
 /// written as `null`.
 #[must_use]
 pub fn error_body(id: Option<&JcsValue>, code: i64) -> Vec<u8> {
-    let mut out = format!(r#"{{"error":{{"code":{code},"message":"#).into_bytes();
-    out.extend_from_slice(&JcsValue::string(message(code)).to_canonical_bytes());
-    out.extend_from_slice(br#"},"id":"#);
-    out.extend_from_slice(&id.map_or_else(|| b"null".to_vec(), JcsValue::to_canonical_bytes));
-    out.extend_from_slice(br#","jsonrpc":"2.0"}"#);
-    out
+    let error = ObjectWriter::begin()
+        .value("code", &wire_code(code))
+        .string("message", message(code));
+    ObjectWriter::begin()
+        .nested("error", error)
+        .value("id", id.unwrap_or(&JcsValue::Null))
+        .string("jsonrpc", "2.0")
+        .finish()
+}
+
+/// `code` as the wire carries it. Every code above is a safe integer, so the `null` is never
+/// written; it would keep the reply an error that says nothing (F-09).
+fn wire_code(code: i64) -> JcsValue {
+    JcsValue::int(code).unwrap_or(JcsValue::Null)
 }
 
 /// -32022's body. The one error with `data`, because MCP requires it of an
 /// `UnsupportedProtocolVersionError`: the versions served, which `server/discover` publishes, and
 /// the agent's own string back. It runs before any token or guard, so it says nothing of policy.
 fn unsupported_version_body(id: &JcsValue, requested: &str) -> Vec<u8> {
-    let mut out =
-        format!(r#"{{"error":{{"code":{UNSUPPORTED_VERSION},"data":{{"requested":"#).into_bytes();
-    out.extend_from_slice(&JcsValue::string(requested).to_canonical_bytes());
-    out.extend_from_slice(br#","supported":["#);
-    out.extend_from_slice(&JcsValue::string(PROTOCOL_VERSION).to_canonical_bytes());
-    out.extend_from_slice(br#"]},"message":"#);
-    out.extend_from_slice(&JcsValue::string(message(UNSUPPORTED_VERSION)).to_canonical_bytes());
-    out.extend_from_slice(br#"},"id":"#);
-    out.extend_from_slice(&id.to_canonical_bytes());
-    out.extend_from_slice(br#","jsonrpc":"2.0"}"#);
-    out
+    let data = ObjectWriter::begin()
+        .string("requested", requested)
+        .strings("supported", [PROTOCOL_VERSION]);
+    let error = ObjectWriter::begin()
+        .value("code", &wire_code(UNSUPPORTED_VERSION))
+        .nested("data", data)
+        .string("message", message(UNSUPPORTED_VERSION));
+    ObjectWriter::begin()
+        .nested("error", error)
+        .value("id", id)
+        .string("jsonrpc", "2.0")
+        .finish()
 }
 
 /// A JSON-RPC result body around `result`, which must be canonical JSON: the bytes the engine
 /// recorded, or a result built here.
 #[must_use]
 pub fn result_body(id: &JcsValue, result: &[u8]) -> Vec<u8> {
-    let mut out = br#"{"id":"#.to_vec();
-    out.extend_from_slice(&id.to_canonical_bytes());
-    out.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
-    out.extend_from_slice(result);
-    out.push(b'}');
-    out
+    ObjectWriter::begin()
+        .value("id", id)
+        .string("jsonrpc", "2.0")
+        .canonical("result", result)
+        .finish()
 }
 
 /// The 200 reply carrying `result`.
@@ -466,31 +474,29 @@ pub fn unavailable(id: &JcsValue) -> Reply {
 /// and `instructions` only when the lockfile pins their text.
 #[must_use]
 pub fn discover_result(instructions: Option<&str>) -> Vec<u8> {
-    let mut out = br#"{"cacheScope":"public","capabilities":{"tools":{}},"#.to_vec();
+    let capabilities = ObjectWriter::begin().nested("tools", ObjectWriter::begin());
+    let mut out = ObjectWriter::begin()
+        .string("cacheScope", "public")
+        .nested("capabilities", capabilities);
     if let Some(text) = instructions {
-        out.extend_from_slice(br#""instructions":"#);
-        out.extend_from_slice(&JcsValue::string(text).to_canonical_bytes());
-        out.push(b',');
+        out = out.string("instructions", text);
     }
-    out.extend_from_slice(br#""resultType":"complete","supportedVersions":["#);
-    out.extend_from_slice(&JcsValue::string(PROTOCOL_VERSION).to_canonical_bytes());
-    out.extend_from_slice(br#"],"ttlMs":0}"#);
-    out
+    out.string("resultType", "complete")
+        .strings("supportedVersions", [PROTOCOL_VERSION])
+        .int("ttlMs", 0)
+        .finish()
 }
 
 /// The `tools/list` result (M1): `tools`, the pinned definitions of every serving server, in
 /// one page, private and never cached, since a quarantine can change it at any moment.
 #[must_use]
 pub fn tools_list_result(tools: &[JcsValue]) -> Vec<u8> {
-    let mut out = br#"{"cacheScope":"private","resultType":"complete","tools":["#.to_vec();
-    for (index, tool) in tools.iter().enumerate() {
-        if index > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(&tool.to_canonical_bytes());
-    }
-    out.extend_from_slice(br#"],"ttlMs":0}"#);
-    out
+    ObjectWriter::begin()
+        .string("cacheScope", "private")
+        .string("resultType", "complete")
+        .array("tools", tools.iter().map(JcsValue::to_canonical_bytes))
+        .int("ttlMs", 0)
+        .finish()
 }
 
 /// The whole `subscriptions/listen` reply (M1): the SSE head, the acknowledgement with no
@@ -498,19 +504,21 @@ pub fn tools_list_result(tools: &[JcsValue]) -> Vec<u8> {
 /// connection. No `notifications/cancelled`: both SDKs treat it as an unexpected close.
 #[must_use]
 pub fn listen_reply(id: &JcsValue) -> Vec<u8> {
-    let mut subscription = br#"{""#.to_vec();
-    subscription.extend_from_slice(SUBSCRIPTION_ID_META_KEY.as_bytes());
-    subscription.extend_from_slice(br#"":"#);
-    subscription.extend_from_slice(&id.to_canonical_bytes());
-    subscription.push(b'}');
-
-    let mut acknowledged = br#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":"#.to_vec();
-    acknowledged.extend_from_slice(&subscription);
-    acknowledged.extend_from_slice(br#","notifications":{}}}"#);
-
-    let mut complete = br#"{"_meta":"#.to_vec();
-    complete.extend_from_slice(&subscription);
-    complete.extend_from_slice(br#","resultType":"complete"}"#);
+    let subscription = ObjectWriter::begin()
+        .value(SUBSCRIPTION_ID_META_KEY, id)
+        .finish();
+    let params = ObjectWriter::begin()
+        .canonical("_meta", &subscription)
+        .nested("notifications", ObjectWriter::begin());
+    let acknowledged = ObjectWriter::begin()
+        .string("jsonrpc", "2.0")
+        .string("method", "notifications/subscriptions/acknowledged")
+        .nested("params", params)
+        .finish();
+    let complete = ObjectWriter::begin()
+        .canonical("_meta", &subscription)
+        .string("resultType", "complete")
+        .finish();
 
     let mut out = http::stream_head("text/event-stream");
     out.extend_from_slice(&sse_event(&acknowledged));
@@ -1060,6 +1068,62 @@ mod tests {
             ))
             .unwrap(),
             r#"{"cacheScope":"private","resultType":"complete","tools":[{"name":"a"}],"ttlMs":0}"#
+        );
+    }
+
+    #[test]
+    fn reply_bodies_stay_canonical_for_hostile_text() {
+        // R-15: every body built here, with hostile text wherever text reaches it.
+        for text in jcs::hostile::TEXT {
+            let id = JcsValue::string(text);
+            let mut call = request(run(
+                &sdk_headers("tools/call", Some("get_invoice")),
+                &call_body(r#""a""#, "get_invoice", &meta_with_token(TOKEN)),
+            ));
+            call.params = JcsObject::from_entries(vec![
+                (JcsString::new("arguments"), id.clone()),
+                (JcsString::new(text), JcsValue::Null),
+            ])
+            .unwrap();
+            let tool = jcs::parse(format!(r#"{{"name":{}}}"#, id.to_canonical_string()).as_bytes())
+                .unwrap();
+            for body in [
+                call.engine_request("01JBAE0Z1TFCQ9Y41W9NF6YYMB"),
+                error_body(Some(&id), PEP_DENIED_CODE),
+                unsupported_version_body(&id, text),
+                result_body(&id, &result_body(&id, b"{}")),
+                discover_result(Some(text)),
+                tools_list_result(&[tool.clone(), tool]),
+            ] {
+                jcs::hostile::assert_canonical(&body);
+            }
+            let reply = String::from_utf8(listen_reply(&id)).unwrap();
+            let (_, events) = reply.split_once("\r\n\r\n").unwrap();
+            for event in events.split("\n\n").filter(|event| !event.is_empty()) {
+                let json = event.strip_prefix("event: message\ndata: ").unwrap();
+                jcs::hostile::assert_canonical(json.as_bytes());
+            }
+        }
+        // The bytes the hand-built versions wrote.
+        assert_eq!(
+            String::from_utf8(unsupported_version_body(
+                &JcsValue::string("1"),
+                "2025-01-01"
+            ))
+            .unwrap(),
+            r#"{"error":{"code":-32022,"data":{"requested":"2025-01-01","supported":["2026-07-28"]},"message":"Unsupported protocol version"},"id":"1","jsonrpc":"2.0"}"#
+        );
+        assert_eq!(
+            String::from_utf8(error_body(None, PARSE_ERROR)).unwrap(),
+            r#"{"error":{"code":-32700,"message":"Parse error"},"id":null,"jsonrpc":"2.0"}"#
+        );
+        assert_eq!(
+            String::from_utf8(result_body(&JcsValue::int(7).unwrap(), b"[1]")).unwrap(),
+            r#"{"id":7,"jsonrpc":"2.0","result":[1]}"#
+        );
+        assert_eq!(
+            String::from_utf8(discover_result(Some("x"))).unwrap(),
+            r#"{"cacheScope":"public","capabilities":{"tools":{}},"instructions":"x","resultType":"complete","supportedVersions":["2026-07-28"],"ttlMs":0}"#
         );
     }
 

@@ -864,8 +864,9 @@ pub struct ToolPolicy {
     /// Maximum number of values in a result.
     pub max_result_nodes: usize,
     /// The strict argument schema every call must satisfy (L1, F-13). The lockfile requires
-    /// one for every tool, declaring exactly the pointers of `args`; `None` is for engine tests.
-    pub schema: Option<ArgSchema>,
+    /// one for every tool, declaring exactly the pointers of `args`. It is not optional, so no
+    /// tool can skip the check.
+    pub schema: ArgSchema,
     /// A payment tool's own step-up threshold. The effective threshold is the smaller of this
     /// and the intent's `step_up_over_minor` (L1).
     pub step_up_over_minor: Option<u64>,
@@ -1442,7 +1443,8 @@ impl ServerStates {
 /// The entities with an unresolved payment, PEP-wide (R1, RV4 #1). Two intents may name the
 /// same invoice, so every engine checks this set for every payment. Keyed by the NFC entity
 /// alone: an invoice id equal to a recipient id is blocked too, which fails closed. Week 2
-/// has no reconciliation, so entries stay until Week 3's replaces this set.
+/// has no reconciliation, so entries stay until Week 3's replaces this set. Entities are kept by
+/// [`claim_key`].
 #[derive(Debug)]
 pub struct UnresolvedEntities {
     entities: RwLock<BTreeSet<String>>,
@@ -1466,7 +1468,7 @@ impl UnresolvedEntities {
         self.entities
             .write()
             .map_err(|_| StoreError::Poisoned)?
-            .insert(entity.to_owned());
+            .insert(claim_key(entity));
         Ok(())
     }
 
@@ -1475,8 +1477,18 @@ impl UnresolvedEntities {
     pub fn contains(&self, entity: &str) -> bool {
         self.entities
             .read()
-            .map_or(true, |entities| entities.contains(entity))
+            .map_or(true, |entities| entities.contains(&claim_key(entity)))
     }
+}
+
+/// The key under which an entity is claimed or blocked PEP-wide: its lowercase form. The config
+/// may spell an invoice id differently from one boot to the next ("INV-1001", then "inv-1001"),
+/// and a case-insensitive store reads both as one invoice, so what an earlier boot paid or left
+/// unresolved must still block it. Two ids that differ only by case therefore block each other,
+/// which fails closed. `config` uses the same fold to refuse both spellings in one config.
+#[must_use]
+pub fn claim_key(entity: &str) -> String {
+    entity.to_lowercase()
 }
 
 /// How many payments each invoice has, live or committed, PEP-wide (RV5 V1). `entity_uses` and
@@ -1507,7 +1519,7 @@ impl EntityClaims {
     /// [`StoreError::CapacityExceeded`] if the count overflows.
     pub fn restore(&self, entity: &str, uses: u32) -> Result<(), StoreError> {
         let mut claims = self.uses.lock().map_err(|_| StoreError::Poisoned)?;
-        let count = claims.entry(entity.to_owned()).or_insert(0);
+        let count = claims.entry(claim_key(entity)).or_insert(0);
         *count = count
             .checked_add(uses)
             .ok_or(StoreError::CapacityExceeded)?;
@@ -1518,7 +1530,7 @@ impl EntityClaims {
     fn allows(&self, entity: &str, max: u32) -> bool {
         self.uses
             .lock()
-            .is_ok_and(|claims| claims.get(entity).copied().unwrap_or(0) < max)
+            .is_ok_and(|claims| claims.get(&claim_key(entity)).copied().unwrap_or(0) < max)
     }
 
     /// Takes a use of `entity` if it has fewer than `max`, atomically: of two engines racing for
@@ -1527,7 +1539,7 @@ impl EntityClaims {
         let Ok(mut claims) = self.uses.lock() else {
             return false;
         };
-        let count = claims.entry(entity.to_owned()).or_insert(0);
+        let count = claims.entry(claim_key(entity)).or_insert(0);
         if *count >= max {
             return false;
         }
@@ -1544,7 +1556,7 @@ impl EntityClaims {
     /// which only ever blocks more.
     fn release(&self, entity: &str) {
         if let Ok(mut claims) = self.uses.lock()
-            && let Some(count) = claims.get_mut(entity)
+            && let Some(count) = claims.get_mut(&claim_key(entity))
         {
             *count = count.saturating_sub(1);
         }
@@ -2964,9 +2976,7 @@ fn g_canon<'a>(
     if !only_declared(arguments, &mut Vec::new(), &declared_paths(tool)) {
         return Err(fail(PolicyError::UndeclaredArgument));
     }
-    if let Some(schema) = &tool.schema
-        && !schema.accepts(arguments)
-    {
+    if !tool.schema.accepts(arguments) {
         return Err(fail(PolicyError::SchemaViolation));
     }
     if state.in_flight.contains_key(&call_id) || state.recorded_call_ids.contains(&call_id) {
@@ -3624,7 +3634,9 @@ mod tests {
             amount_binding: None,
             max_result_bytes: 1_048_576,
             max_result_nodes: 8192,
-            schema: None,
+            // Any object, so these tests reach the engine's own role checks; the schema's own
+            // test sets a strict one.
+            schema: ArgSchema::any_object(),
             step_up_over_minor: None,
         }
     }
@@ -5783,7 +5795,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut engine = engine_with_pins(|pins| pay_invoice_pin(pins).schema = Some(schema));
+        let mut engine = engine_with_pins(|pins| pay_invoice_pin(pins).schema = schema);
         lookup(&mut engine, 1, "INV-1001", "30000", "USD");
         for (id, arguments) in [
             (
@@ -6395,6 +6407,23 @@ mod tests {
         claims.restore("OLD", 1).unwrap();
         claims.restore("OLD", 1).unwrap();
         assert!(!claims.allows("OLD", 2));
+    }
+
+    #[test]
+    fn a_respelled_invoice_meets_its_earlier_claim_and_block() {
+        // R-12: an earlier boot paid "INV-1001" and left "INV-2002" unresolved; this boot's
+        // config spells them in lower case.
+        let claims = EntityClaims::empty();
+        claims.restore("INV-1001", 1).unwrap();
+        assert!(!claims.allows("inv-1001", 1), "paid under its old spelling");
+        assert!(!claims.try_claim("inv-1001", 1));
+        claims.release("inv-1001");
+        assert!(claims.try_claim("Inv-1001", 1), "a release meets it too");
+        let unresolved = UnresolvedEntities::empty();
+        unresolved.insert("INV-2002").unwrap();
+        assert!(unresolved.contains("inv-2002"));
+        assert!(!unresolved.contains("INV-2003"));
+        assert_eq!(claim_key("INV-1001"), claim_key("inv-1001"));
     }
 
     #[test]

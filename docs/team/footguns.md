@@ -52,3 +52,8 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 ## FG-12: one uid for everything
 - **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it.
 - **What to do.** Never set the flag in Compose or production, and never copy a test config there.
+
+## FG-13: a second worktree is outside the hooks, and the VM is small
+- **What happens.** The PostToolUse and Stop hooks `cd "$CLAUDE_PROJECT_DIR"`, the main clone. An edit in another worktree triggers a `cargo check` of the main clone, which says nothing about the edit, and the Stop hook looks only at the main clone's diff. The WSL VM has about 3.5 GB of memory, and the sabotage run builds its own images with cargo inside Docker.
+- **How it showed.** Two sessions on R-05/R-11 and R-07 to R-15 at once, 2026-11-30: one ran G3 and the full sabotage run while the other edited in `../agent-authority-fabric-r07`.
+- **What to do.** In a second worktree, run `cargo check` and `scripts/loop.sh` there yourself. Agree with the other session before any cargo run while a gate or sabotage run is live, and wait for its word.

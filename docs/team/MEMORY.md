@@ -36,6 +36,7 @@ One line each here; the evidence for each is in [footguns.md](footguns.md).
 | FG-10 | CLAUDE.md uses CRLF line endings. Edit it with a CRLF-aware tool. |
 | FG-11 | Cargo trusts mtimes, and Docker's COPY preserves them, so a stale cached binary can ship. The Dockerfile touches the sources to prevent it. Never remove that. |
 | FG-12 | The e2e and RV5 worlds run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it outside tests. |
+| FG-13 | The project's cargo-check hooks run in `$CLAUDE_PROJECT_DIR`, the main clone, so they never check an edit made in a second worktree. The VM has about 3.5 GB, so a cargo build beside a Compose image build can run it out of memory. A second worktree checks its own edits, and runs cargo only when no gate run is live. |
 
 ## Workflow
 

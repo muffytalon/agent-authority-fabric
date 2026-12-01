@@ -34,6 +34,7 @@ use pep_sidecar::engine::{
 };
 use pep_sidecar::http::{self, Deadlines, TimedRead};
 use pep_sidecar::jcs::{self, ParseOptions};
+use pep_sidecar::schema::ArgSchema;
 use pep_sidecar::tokens::{
     CallProofClaims, CallProofExpectations, EpisodeClaims, Es256Signer, ReplayCache,
     issue_call_proof, mint_episode_token, verify_call_proof,
@@ -322,7 +323,34 @@ fn a_call_proof_has_exactly_one_accepted_encoding() {
     assert!(verify(&proof).is_err());
 }
 
+/// A strict schema as a lockfile pins one: closed, declaring exactly the args, each typed for its
+/// role, and every one but free data required. Types only, with no ranges, so an amount of 0 or
+/// -5 still reaches the engine's own amount check.
+fn schema_for(args: &[ArgSpec]) -> ArgSchema {
+    let mut properties = Vec::new();
+    let mut required = Vec::new();
+    for spec in args {
+        let name = spec.pointer.trim_start_matches('/');
+        let kind = if spec.role == ArgRole::Amount {
+            "integer"
+        } else {
+            "string"
+        };
+        properties.push(format!(r#""{name}":{{"type":"{kind}"}}"#));
+        if spec.role != ArgRole::Data {
+            required.push(format!(r#""{name}""#));
+        }
+    }
+    let text = format!(
+        r#"{{"type":"object","additionalProperties":false,"required":[{}],"properties":{{{}}}}}"#,
+        required.join(","),
+        properties.join(",")
+    );
+    ArgSchema::parse(&jcs::parse(text.as_bytes()).unwrap()).unwrap()
+}
+
 fn tool(name: &str, effect: EffectClass, args: Vec<ArgSpec>) -> ToolPolicy {
+    let schema = schema_for(&args);
     ToolPolicy {
         name: name.to_owned(),
         server_id: "a".to_owned(),
@@ -337,7 +365,7 @@ fn tool(name: &str, effect: EffectClass, args: Vec<ArgSpec>) -> ToolPolicy {
         amount_binding: None,
         max_result_bytes: 4096,
         max_result_nodes: 256,
-        schema: None,
+        schema,
         step_up_over_minor: None,
     }
 }

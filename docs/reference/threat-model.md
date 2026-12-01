@@ -12,10 +12,10 @@
 | Property | Means | Enforced by |
 |---|---|---|
 | No bypass | Every execution at a tool joins an `allow` | Only the broker reaches tools, and only with a valid proof; the oracle checks the join |
-| Money stays inside the intent | Amounts are bound to trusted witnesses, within the per-call, cumulative, call-count and decline limits, for allowed entities | `g_amount`, `g_label`, `g_budget`, `g_entity` (`src/engine.rs:3015-3286`, `:3310-3344`) |
-| Unknown means spent | An ambiguous outcome stays counted, PEP-wide | `settle(Unknown)` (`src/engine.rs:2440`); the unresolved set |
+| Money stays inside the intent | Amounts are bound to trusted witnesses, within the per-call, cumulative, call-count and decline limits, for allowed entities | `g_amount`, `g_label`, `g_budget`, `g_entity` (`src/engine.rs:3025-3296`, `:3310-3344`) |
+| Unknown means spent | An ambiguous outcome stays counted, PEP-wide | `settle(Unknown)` (`src/engine.rs:2452`); the unresolved set |
 | Taint is not laundered | Agent writes carry their label to every later read of that location, and to verbatim copies | F-08: location and content indexes; F-09: the ratchet |
-| The host's powers stay with the host | Approvals, trusted inputs, end and resume need the operator's socket | `HostAuthority` (`src/engine.rs:1322`); the peer check |
+| The host's powers stay with the host | Approvals, trusted inputs, end and resume need the operator's socket | `HostAuthority` (`src/engine.rs:1323`); the peer check |
 | Replays fail | Proofs are single-use and short-lived, and tokens are bound to their exact bytes | `ReplayCache` (`src/tokens.rs:1276`); `Registry::admit` |
 
 ## Known limits (accepted or open)

@@ -246,6 +246,15 @@ def volume_listing():
             (line.split("|") for line in out.splitlines())}
 
 
+def volume_room(volume):
+    """The bytes free on `volume`'s filesystem, seen as `volume_listing` sees it."""
+    out = run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+               "--cap-add", "DAC_READ_SEARCH", "--security-opt", "no-new-privileges:true", "--user", "0:0",
+               "-v", f"{PROJECT}_{volume}:/v:ro", "--entrypoint", "df", PROBE_IMAGE,
+               "--output=avail", "-B1", "/v"]).stdout
+    return int(out.split()[-1])
+
+
 def check_volumes():
     listing = volume_listing()
     for volume, entry, owner, mode, kind in VOLUME_LAYOUT:
@@ -298,11 +307,12 @@ def check_pep_limits():
     bytes_needed = (72 * episodes + 2 * connections) << 20
     memory = cgroup_limit(pid, "memory.max")
     expect(f"pep: memory.max {memory} covers about {bytes_needed} bytes", int(memory) >= bytes_needed, memory)
-    options = json.loads(run(["docker", "volume", "inspect", f"{PROJECT}_pep-log"]).stdout)[0]["Options"]["o"]
-    size = re.search(r"size=(\d+)m", options)
+    options = json.loads(run(["docker", "volume", "inspect", f"{PROJECT}_pep-log"]).stdout)[0]["Options"]
+    expect("pep-log: on disk, not tmpfs (R-08)", not options, options)
     needed_log = config["log"]["max_bytes"] * 5 // 2
-    expect(f"pep-log: its cap holds both logs and their rotations, {needed_log} bytes",
-           size is not None and int(size.group(1)) << 20 >= needed_log, options)
+    room = volume_room("pep-log")
+    expect(f"pep-log: its disk has room for both logs and their rotations, {needed_log} bytes",
+           room >= needed_log, room)
 
 
 def posture(label, name, service, profile):

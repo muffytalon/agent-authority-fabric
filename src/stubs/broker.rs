@@ -45,7 +45,7 @@ use crate::config::{Fields, LoadError, Problem, is_plain_name, lockfile_section,
 use crate::engine::{ArgRole, EffectClass, EntityKind, ToolPolicy, entity_key, idempotency_key};
 use crate::forward::{CALL_PROOF_META_KEY, OUTCOME_META_KEY, PROTOCOL_VERSION};
 use crate::http::{Request, Status, response};
-use crate::jcs::{self, JcsObject, JcsString, JcsValue, ParseOptions};
+use crate::jcs::{self, JcsObject, JcsString, JcsValue, ObjectWriter, ParseOptions};
 use crate::lockfile::{Lockfile, MAX_SERVER_ID, load_signed};
 use crate::peercred::{bind_safe_listener, require_peer};
 use crate::serve::accept_loop_with;
@@ -642,7 +642,23 @@ impl Broker {
             headers.push(("Mcp-Name", name.to_owned()));
         }
         headers.extend_from_slice(extra);
-        let body = strip_params_meta(message).to_canonical_bytes();
+        let Some(stripped) = strip_params_meta(message) else {
+            // Nothing is sent, so the tool server cannot have seen it.
+            return (
+                no_answer(id),
+                Verdict {
+                    jti: None,
+                    action_digest: None,
+                    idempotency_key: None,
+                    entity_key: None,
+                    phase: Phase::Rejected,
+                    reason: "the request's reserved _meta could not be stripped",
+                    outcome: None,
+                    leg: None,
+                },
+            );
+        };
+        let body = stripped.to_canonical_bytes();
         let leg = LegTimer::default();
         let reply = post(&Post {
             endpoint: &route.endpoint,
@@ -710,32 +726,23 @@ impl Broker {
         when: When,
         broker_us: Option<u64>,
     ) {
-        let text = |value: Option<&str>| {
-            value.map_or_else(
-                || "null".to_owned(),
-                |value| JcsValue::string(value).to_canonical_string(),
-            )
-        };
-        let line = format!(
-            r#"{{"action_digest":{},"broker_us":{},"entity_key":{},"idempotency_key":{},"jti":{},"method":{},"outcome":{},"reason":{},"server_id":{},"ts_ms":{},"upstream_id":{},"v":1,"verdict":{}}}"#,
-            text(verdict.action_digest.as_deref()),
-            broker_us.map_or_else(|| "null".to_owned(), |us| us.to_string()),
-            text(verdict.entity_key.as_deref()),
-            text(verdict.idempotency_key.as_deref()),
-            text(verdict.jti.as_deref()),
-            text(Some(method)),
-            text(verdict.outcome),
-            text(Some(verdict.reason)),
-            text(Some(server_id)),
-            when.now_ms,
-            text(Some(upstream_id)),
-            text(Some(verdict.phase.name())),
-        );
+        let line = ObjectWriter::begin()
+            .string_or_null("action_digest", verdict.action_digest.as_deref())
+            .measurement("broker_us", broker_us)
+            .string_or_null("entity_key", verdict.entity_key.as_deref())
+            .string_or_null("idempotency_key", verdict.idempotency_key.as_deref())
+            .string_or_null("jti", verdict.jti.as_deref())
+            .string("method", method)
+            .string_or_null("outcome", verdict.outcome)
+            .string("reason", verdict.reason)
+            .string("server_id", server_id)
+            .measurement("ts_ms", Some(when.now_ms))
+            .string("upstream_id", upstream_id)
+            .int("v", 1)
+            .string("verdict", verdict.phase.name())
+            .finish();
         if let Ok(mut log) = self.log.lock() {
-            drop(
-                log.write_all(line.as_bytes())
-                    .and_then(|()| log.write_all(b"\n")),
-            );
+            drop(log.write_all(&line).and_then(|()| log.write_all(b"\n")));
         }
     }
 }
@@ -793,45 +800,39 @@ fn invoice_key(
     Some(entity_key(invoice, *amount, currency))
 }
 
-/// `message` with every reserved member removed from `params._meta`.
-fn strip_params_meta(message: &JcsValue) -> JcsValue {
+/// `message` with every reserved member removed from `params._meta`. `None` if an object cannot be
+/// rebuilt, so a failure sends nothing rather than the unstripped message.
+fn strip_params_meta(message: &JcsValue) -> Option<JcsValue> {
     let Some(object) = message.as_object() else {
-        return message.clone();
+        return Some(message.clone());
     };
-    let entries = object
-        .entries()
-        .iter()
-        .map(|(key, value)| {
-            if key.as_str() != "params" {
-                return (key.clone(), value.clone());
+    let mut entries = Vec::new();
+    for (key, value) in object.entries() {
+        let value = match (key.as_str(), value.as_object()) {
+            ("params", Some(params)) => {
+                let mut inner = Vec::new();
+                for (name, member) in params.entries() {
+                    let member = if name.as_str() == "_meta" {
+                        without_reserved(member)?
+                    } else {
+                        member.clone()
+                    };
+                    inner.push((name.clone(), member));
+                }
+                JcsValue::Object(JcsObject::from_entries(inner).ok()?)
             }
-            let params = value.as_object().map_or_else(
-                || value.clone(),
-                |params| {
-                    let inner = params
-                        .entries()
-                        .iter()
-                        .map(|(name, member)| {
-                            if name.as_str() == "_meta" {
-                                (name.clone(), without_reserved(member))
-                            } else {
-                                (name.clone(), member.clone())
-                            }
-                        })
-                        .collect();
-                    JcsObject::from_entries(inner).map_or_else(|_| value.clone(), JcsValue::Object)
-                },
-            );
-            (key.clone(), params)
-        })
-        .collect();
-    JcsObject::from_entries(entries).map_or_else(|_| message.clone(), JcsValue::Object)
+            _ => value.clone(),
+        };
+        entries.push((key.clone(), value));
+    }
+    JcsObject::from_entries(entries).ok().map(JcsValue::Object)
 }
 
-/// An object without its `dev.pep-sidecar/*` members.
-fn without_reserved(value: &JcsValue) -> JcsValue {
+/// An object without its `dev.pep-sidecar/*` members; anything else as it is, since it has no
+/// members to strip. `None` if the object cannot be rebuilt, never the unstripped object.
+fn without_reserved(value: &JcsValue) -> Option<JcsValue> {
     let Some(object) = value.as_object() else {
-        return value.clone();
+        return Some(value.clone());
     };
     let kept: Vec<(JcsString, JcsValue)> = object
         .entries()
@@ -839,7 +840,7 @@ fn without_reserved(value: &JcsValue) -> JcsValue {
         .filter(|(key, _)| !key.as_str().starts_with(RESERVED))
         .cloned()
         .collect();
-    JcsObject::from_entries(kept).map_or_else(|_| value.clone(), JcsValue::Object)
+    JcsObject::from_entries(kept).ok().map(JcsValue::Object)
 }
 
 /// The tool server's reply as the PEP gets it: one JSON-RPC response with this id, and every
@@ -859,12 +860,12 @@ fn clean_reply(id: &str, body: &[u8]) -> Option<Vec<u8>> {
                 .iter()
                 .map(|(key, member)| {
                     if key.as_str() == "_meta" {
-                        (key.clone(), without_reserved(member))
+                        Some((key.clone(), without_reserved(member)?))
                     } else {
-                        (key.clone(), member.clone())
+                        Some((key.clone(), member.clone()))
                     }
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
             (
                 "result",
                 JcsValue::Object(JcsObject::from_entries(entries).ok()?),
@@ -923,25 +924,28 @@ fn settle(id: &str, body: &[u8]) -> (Vec<u8>, Option<&'static str>) {
     let Ok(result) = JcsObject::from_entries(entries) else {
         return (no_answer_payment(id), Some("unknown"));
     };
-    let mut out = br#"{"id":"#.to_vec();
-    out.extend(JcsValue::string(id).to_canonical_bytes());
-    out.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
-    out.extend(JcsValue::Object(result).to_canonical_bytes());
-    out.push(b'}');
+    let out = ObjectWriter::begin()
+        .string("id", id)
+        .string("jsonrpc", "2.0")
+        .object("result", &result)
+        .finish();
     (out, Some(outcome))
 }
 
 /// A JSON-RPC error for the PEP, with the payment outcome in `data` when there is one.
 fn error_reply(id: &str, message: &str, outcome: Option<&str>) -> Vec<u8> {
-    let data = outcome.map_or_else(String::new, |outcome| {
-        format!(r#""data":{{"{OUTCOME_META_KEY}":"{outcome}"}},"#)
-    });
-    format!(
-        r#"{{"error":{{"code":-31503,{data}"message":{}}},"id":{},"jsonrpc":"2.0"}}"#,
-        JcsValue::string(message).to_canonical_string(),
-        JcsValue::string(id).to_canonical_string()
-    )
-    .into_bytes()
+    let mut error = ObjectWriter::begin().int("code", -31503);
+    if let Some(outcome) = outcome {
+        error = error.nested(
+            "data",
+            ObjectWriter::begin().string(OUTCOME_META_KEY, outcome),
+        );
+    }
+    ObjectWriter::begin()
+        .nested("error", error.string("message", message))
+        .string("id", id)
+        .string("jsonrpc", "2.0")
+        .finish()
 }
 
 /// A refused Call Proof: nothing reached the tool server.
@@ -1128,7 +1132,8 @@ mod tests {
             br#"{"id":"01J","jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"dev.pep-sidecar/call-proof":"eyJ.p","dev.pep-sidecar/other":1,"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"arguments":{},"name":"t"}}"#,
         )
         .unwrap();
-        let stripped = String::from_utf8(strip_params_meta(&message).to_canonical_bytes()).unwrap();
+        let stripped =
+            String::from_utf8(strip_params_meta(&message).unwrap().to_canonical_bytes()).unwrap();
         assert!(!stripped.contains("dev.pep-sidecar"));
         assert!(
             stripped
@@ -1194,5 +1199,37 @@ mod tests {
             jcs::canonicalize(&refused("01J", true)).unwrap(),
             refused("01J", true)
         );
+    }
+
+    #[test]
+    fn replies_stay_canonical_for_hostile_text() {
+        // R-15: the bytes the hand-built versions wrote, then hostile text wherever text goes.
+        assert_eq!(
+            String::from_utf8(no_answer_payment("01J")).unwrap(),
+            r#"{"error":{"code":-31503,"data":{"dev.pep-sidecar/outcome":"unknown"},"message":"no answer"},"id":"01J","jsonrpc":"2.0"}"#
+        );
+        assert_eq!(
+            String::from_utf8(no_answer("01J")).unwrap(),
+            r#"{"error":{"code":-31503,"message":"no answer"},"id":"01J","jsonrpc":"2.0"}"#
+        );
+        let (reply, _) = settle(
+            "01J",
+            br#"{"id":"01J","jsonrpc":"2.0","result":{"structuredContent":{"status":"executed"}}}"#,
+        );
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            r#"{"id":"01J","jsonrpc":"2.0","result":{"_meta":{"dev.pep-sidecar/outcome":"executed"},"structuredContent":{"status":"executed"}}}"#
+        );
+        for text in jcs::hostile::TEXT {
+            jcs::hostile::assert_canonical(&error_reply(text, text, Some(text)));
+            jcs::hostile::assert_canonical(&error_reply(text, text, None));
+            let body = format!(
+                r#"{{"id":"01J","jsonrpc":"2.0","result":{{"_meta":{{"k":{0}}},"structuredContent":{{"status":{0}}}}}}}"#,
+                JcsValue::string(text).to_canonical_string()
+            );
+            let (reply, found) = settle(text, body.as_bytes());
+            assert_eq!(found, Some("unknown"), "{text:?}");
+            jcs::hostile::assert_canonical(&reply);
+        }
     }
 }

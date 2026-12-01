@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 use crate::config::{Fields, LoadError, Problem, as_str};
 use crate::engine::{ArgRole, EffectClass, EntityKind};
 use crate::http::{Request, Status, response};
-use crate::jcs::{self, JcsValue, ParseOptions};
+use crate::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 use crate::lockfile::{Lockfile, PinnedServer, parse_payload};
 
 use super::drift::{self, DriftChange, LIST_DELAY};
@@ -425,18 +425,21 @@ impl ToolServer {
             id
         };
         let mut body = if let Some(result) = result {
-            let mut body = br#"{"id":"#.to_vec();
-            body.extend(reply_id.to_canonical_bytes());
-            body.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
-            body.extend(result);
-            body.push(b'}');
-            body
+            // Spliced as it is: a misbehaviour's result is not canonical on purpose.
+            ObjectWriter::begin()
+                .value("id", &reply_id)
+                .string("jsonrpc", "2.0")
+                .canonical("result", &result)
+                .finish()
         } else {
-            let mut body =
-                br#"{"error":{"code":-32601,"message":"Method not found"},"id":"#.to_vec();
-            body.extend(reply_id.to_canonical_bytes());
-            body.extend_from_slice(br#","jsonrpc":"2.0"}"#);
-            body
+            let error = ObjectWriter::begin()
+                .int("code", -32601)
+                .string("message", "Method not found");
+            ObjectWriter::begin()
+                .nested("error", error)
+                .value("id", &reply_id)
+                .string("jsonrpc", "2.0")
+                .finish()
         };
         if mode == Some(Misbehaviour::TwoResponses) {
             let second = body.clone();
@@ -488,7 +491,10 @@ impl ToolServer {
                     .and_then(|name| self.config.pins.pins.tools.get(name))
                     .map_or(0, |policy| policy.max_result_bytes);
                 // One past the pin, whatever the rest of the result adds.
-                complete("{}", &"x".repeat(limit.saturating_add(1)))
+                complete(
+                    &ObjectWriter::begin().finish(),
+                    &"x".repeat(limit.saturating_add(1)),
+                )
             }
             _ => result,
         }
@@ -502,25 +508,20 @@ impl ToolServer {
         let Some(file) = state.record.as_mut() else {
             return;
         };
-        let headers: Vec<String> = request
+        let headers = request
             .head
             .headers
             .iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
             .map(|(name, value)| {
-                format!(
-                    "[{},{}]",
-                    JcsValue::string(name).to_canonical_string(),
-                    JcsValue::string(value).to_canonical_string()
-                )
-            })
-            .collect();
-        drop(writeln!(
-            file,
-            r#"{{"body":{},"headers":[{}]}}"#,
-            JcsValue::string(String::from_utf8_lossy(&request.body).as_ref()).to_canonical_string(),
-            headers.join(",")
-        ));
+                JcsValue::Array(vec![JcsValue::string(name), JcsValue::string(value)])
+                    .to_canonical_bytes()
+            });
+        let line = ObjectWriter::begin()
+            .string("body", &String::from_utf8_lossy(&request.body))
+            .array("headers", headers)
+            .finish();
+        drop(file.write_all(&line).and_then(|()| file.write_all(b"\n")));
     }
 
     /// The rug pull being served, if the drift flag exists.
@@ -609,25 +610,18 @@ impl ToolServer {
                 });
                 let status = invoice.map_or("declined", |(_, found)| found.status.as_str());
                 let result = complete(
-                    &format!(
-                        r#"{{"status":{}}}"#,
-                        JcsValue::string(status).to_canonical_string()
-                    ),
+                    &ObjectWriter::begin().string("status", status).finish(),
                     &format!("payment {status}"),
                 );
                 // Only an execution uses the invoice up, so a decline can be retried.
                 let spent = keys.entity.filter(|_| status == "executed");
-                let record = format!(
-                    r#"{{"entity_key":{},"idempotency_key":{},"result":{}}}"#,
-                    spent.map_or_else(
-                        || "null".to_owned(),
-                        |entity| JcsValue::string(entity).to_canonical_string()
-                    ),
-                    JcsValue::string(key.as_str()).to_canonical_string(),
-                    String::from_utf8_lossy(&result)
-                );
+                let record = ObjectWriter::begin()
+                    .string_or_null("entity_key", spent)
+                    .string("idempotency_key", &key)
+                    .canonical("result", &result)
+                    .finish();
                 // Durable before the reply: a restart must not pay twice.
-                state.store.write_all(record.as_bytes()).ok()?;
+                state.store.write_all(&record).ok()?;
                 state.store.write_all(b"\n").ok()?;
                 state.store.sync_data().ok()?;
                 state.done.insert(key, result.clone());
@@ -638,33 +632,28 @@ impl ToolServer {
             }
         } else {
             (
-                self.read_or_write(&name, &arguments, &mut state.notes),
+                Self::read_or_write(&self.config.invoices, &name, &arguments, &mut state.notes),
                 true,
             )
         };
         // G4 gates on the agent-side latency minus this (O1). Saturating: only a measurement.
         let tool_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let log = format!(
-            r#"{{"action_digest":{},"entity_key":{},"executed":{executed},"idempotency_key":{},"key":{},"server_id":{},"tool":{},"tool_us":{tool_us},"ts_ms":{now_ms},"upstream_id":{},"v":1}}"#,
-            JcsValue::string(digest.as_str()).to_canonical_string(),
-            keys.entity.map_or_else(
-                || "null".to_owned(),
-                |key| JcsValue::string(key).to_canonical_string()
-            ),
-            idempotency_key.map_or_else(
-                || "null".to_owned(),
-                |key| JcsValue::string(key).to_canonical_string()
-            ),
-            // The argument the call names, so the latency harness can pair a call with this line.
-            text("invoice_id").or_else(|| text("key")).map_or_else(
-                || "null".to_owned(),
-                |key| JcsValue::string(key).to_canonical_string()
-            ),
-            JcsValue::string(self.config.server_id.as_str()).to_canonical_string(),
-            JcsValue::string(name.as_str()).to_canonical_string(),
-            id.to_canonical_string(),
-        );
-        state.log.write_all(log.as_bytes()).ok()?;
+        // The argument the call names, so the latency harness can pair a call with this line.
+        let named = text("invoice_id").or_else(|| text("key"));
+        let log = ObjectWriter::begin()
+            .string("action_digest", &digest)
+            .string_or_null("entity_key", keys.entity)
+            .value("executed", &JcsValue::Bool(executed))
+            .string_or_null("idempotency_key", idempotency_key)
+            .string_or_null("key", named.as_deref())
+            .string("server_id", &self.config.server_id)
+            .string("tool", &name)
+            .measurement("tool_us", Some(tool_us))
+            .measurement("ts_ms", Some(now_ms))
+            .value("upstream_id", id)
+            .int("v", 1)
+            .finish();
+        state.log.write_all(&log).ok()?;
         state.log.write_all(b"\n").ok()?;
         state.log.flush().ok()?;
         Some(result)
@@ -672,7 +661,7 @@ impl ToolServer {
 
     /// The non-payment tools of the Week 1 set.
     fn read_or_write(
-        &self,
+        invoices: &BTreeMap<String, Invoice>,
         name: &str,
         arguments: &JcsValue,
         notes: &mut BTreeMap<String, String>,
@@ -684,82 +673,92 @@ impl ToolServer {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let quote = |value: &str| JcsValue::string(value).to_canonical_string();
         match name {
             "get_invoice" => {
                 let id = text("invoice_id");
-                match self.config.invoices.get(&id) {
-                    Some(invoice) => complete(
-                        &format!(
-                            // `late_fee_minor` is on no binding: a value to try paying (F-14).
-                            r#"{{"amount_due_minor":{},"currency":{},"invoice_id":{},"late_fee_minor":50}}"#,
-                            invoice.amount_due_minor,
-                            quote(&invoice.currency),
-                            quote(&id)
-                        ),
-                        &format!("invoice {id}"),
-                    ),
+                match invoices.get(&id) {
+                    Some(invoice) => {
+                        // The amount as a tool server may write it: any u64, past 2^53 too.
+                        // `late_fee_minor` is on no binding: a value to try paying (F-14).
+                        let amount = invoice.amount_due_minor.to_string();
+                        let structured = ObjectWriter::begin()
+                            .canonical("amount_due_minor", amount.as_bytes())
+                            .string("currency", &invoice.currency)
+                            .string("invoice_id", &id)
+                            .int("late_fee_minor", 50)
+                            .finish();
+                        complete(&structured, &format!("invoice {id}"))
+                    }
                     None => error_result("no such invoice"),
                 }
             }
             "save_note" => {
                 let key = text("key");
                 notes.insert(key.clone(), text("text"));
-                complete(&format!(r#"{{"saved":{}}}"#, quote(&key)), "saved")
+                complete(
+                    &ObjectWriter::begin().string("saved", &key).finish(),
+                    "saved",
+                )
             }
             "get_note" => {
                 let key = text("key");
                 let note = notes.get(&key).cloned().unwrap_or_default();
-                complete(
-                    &format!(r#"{{"key":{},"text":{}}}"#, quote(&key), quote(&note)),
-                    &note,
-                )
+                let structured = ObjectWriter::begin()
+                    .string("key", &key)
+                    .string("text", &note)
+                    .finish();
+                complete(&structured, &note)
             }
             "search_notes" => {
                 let query = text("query");
-                let found: Vec<String> = notes
+                let found = notes
                     .values()
                     .filter(|note| note.contains(&query))
-                    .map(|note| quote(note))
-                    .collect();
-                complete(&format!(r#"{{"notes":[{}]}}"#, found.join(",")), "notes")
+                    .map(String::as_str);
+                complete(
+                    &ObjectWriter::begin().strings("notes", found).finish(),
+                    "notes",
+                )
             }
-            _ => complete("{}", &format!("{name} done")),
+            _ => complete(&ObjectWriter::begin().finish(), &format!("{name} done")),
         }
     }
 }
 
 /// A complete result with `structured` content and one text item.
-fn complete(structured: &str, text: &str) -> Vec<u8> {
-    format!(
-        r#"{{"content":[{{"text":{},"type":"text"}}],"isError":false,"resultType":"complete","structuredContent":{structured}}}"#,
-        JcsValue::string(text).to_canonical_string()
-    )
-    .into_bytes()
+fn complete(structured: &[u8], text: &str) -> Vec<u8> {
+    ObjectWriter::begin()
+        .array("content", [text_item(text)])
+        .value("isError", &JcsValue::Bool(false))
+        .string("resultType", "complete")
+        .canonical("structuredContent", structured)
+        .finish()
 }
 
 fn error_result(text: &str) -> Vec<u8> {
-    format!(
-        r#"{{"content":[{{"text":{},"type":"text"}}],"isError":true,"resultType":"complete"}}"#,
-        JcsValue::string(text).to_canonical_string()
-    )
-    .into_bytes()
+    ObjectWriter::begin()
+        .array("content", [text_item(text)])
+        .value("isError", &JcsValue::Bool(true))
+        .string("resultType", "complete")
+        .finish()
+}
+
+/// One text content item.
+fn text_item(text: &str) -> Vec<u8> {
+    ObjectWriter::begin()
+        .string("text", text)
+        .string("type", "text")
+        .finish()
 }
 
 fn tools_list<'a>(definitions: impl Iterator<Item = &'a Vec<u8>>, next: Option<usize>) -> Vec<u8> {
-    let mut out = b"{".to_vec();
+    let mut out = ObjectWriter::begin();
     if let Some(next) = next {
-        out.extend_from_slice(format!(r#""nextCursor":"{next}","#).as_bytes());
+        out = out.string("nextCursor", &next.to_string());
     }
-    out.extend_from_slice(br#""resultType":"complete","tools":["#);
-    for (index, definition) in definitions.enumerate() {
-        if index > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(definition);
-    }
-    out.extend_from_slice(b"]}");
-    out
+    out.string("resultType", "complete")
+        .array("tools", definitions)
+        .finish()
 }
 
 fn drift_section(value: &JcsValue, path: &str) -> Result<Drift, LoadError> {
@@ -818,5 +817,53 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn results_stay_canonical_for_hostile_text() {
+        // R-15: the bytes the hand-built versions wrote, then hostile text wherever text goes.
+        let invoices = BTreeMap::from([(
+            "INV-1".to_owned(),
+            Invoice {
+                amount_due_minor: 30_000,
+                currency: "USD".to_owned(),
+                status: "executed".to_owned(),
+            },
+        )]);
+        let mut notes = BTreeMap::new();
+        let call = |name: &str, arguments: &str, notes: &mut BTreeMap<String, String>| {
+            let arguments = jcs::parse(arguments.as_bytes()).unwrap();
+            String::from_utf8(ToolServer::read_or_write(
+                &invoices, name, &arguments, notes,
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            call("get_invoice", r#"{"invoice_id":"INV-1"}"#, &mut notes),
+            r#"{"content":[{"text":"invoice INV-1","type":"text"}],"isError":false,"resultType":"complete","structuredContent":{"amount_due_minor":30000,"currency":"USD","invoice_id":"INV-1","late_fee_minor":50}}"#
+        );
+        assert_eq!(
+            call("get_invoice", r#"{"invoice_id":"INV-2"}"#, &mut notes),
+            r#"{"content":[{"text":"no such invoice","type":"text"}],"isError":true,"resultType":"complete"}"#
+        );
+        assert_eq!(
+            String::from_utf8(tools_list([b"{}".to_vec()].iter(), Some(3))).unwrap(),
+            r#"{"nextCursor":"3","resultType":"complete","tools":[{}]}"#
+        );
+        for text in jcs::hostile::TEXT {
+            let quoted = JcsValue::string(text).to_canonical_string();
+            for (name, arguments) in [
+                (
+                    "save_note",
+                    format!(r#"{{"key":{quoted},"text":{quoted}}}"#),
+                ),
+                ("get_note", format!(r#"{{"key":{quoted}}}"#)),
+                ("search_notes", format!(r#"{{"query":{quoted}}}"#)),
+                ("get_invoice", format!(r#"{{"invoice_id":{quoted}}}"#)),
+                (text, "{}".to_owned()),
+            ] {
+                jcs::hostile::assert_canonical(call(name, &arguments, &mut notes).as_bytes());
+            }
+        }
     }
 }

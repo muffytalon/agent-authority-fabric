@@ -42,7 +42,7 @@ use pep_sidecar::config::{self, Config};
 use pep_sidecar::decision_log::DecisionLog;
 use pep_sidecar::engine::{
     EntityClaims, EntityKind, HostAuthority, MAX_IN_FLIGHT, ServerState, ServerStates, Shared,
-    UnresolvedEntities, encode_ulid,
+    StoreError, UnresolvedEntities, encode_ulid,
 };
 use pep_sidecar::http::Caps;
 use pep_sidecar::jcs;
@@ -541,10 +541,7 @@ fn lock_scan(config_path: &Path, draft_path: &Path) -> Result<(), String> {
         jcs::MAX_DEFINITION_BYTES,
     );
     let mut entropy = os_entropy().map_err(|error| format!("entropy: {error}"))?;
-    let mut next_id = || {
-        let now = unix_now().ok()?.checked_mul(1000)?;
-        new_ulid(&mut entropy, now).ok().map(encode_ulid)
-    };
+    let mut next_id = || next_ulid(&mut entropy);
     let deadline = millis(settings.drift_poll_deadline_ms);
     let mut served: BTreeMap<String, Served> = BTreeMap::new();
     let servers = draft
@@ -592,10 +589,7 @@ fn first_polls(
     entropy: &mut fs::File,
 ) -> Result<(), String> {
     let deadline = millis(config.limits.drift_poll_deadline_ms);
-    let mut next_id = || {
-        let now = unix_now().ok()?.checked_mul(1000)?;
-        new_ulid(entropy, now).ok().map(encode_ulid)
-    };
+    let mut next_id = || next_ulid(entropy);
     for (server_id, pinned) in &config.pins.servers {
         if servers.state(server_id) == ServerState::Quarantined {
             log(&format!(
@@ -604,24 +598,51 @@ fn first_polls(
             continue;
         }
         let outcome = poll(broker, server_id, pinned, &mut next_id, deadline);
-        let applied = match outcome {
-            PollOutcome::Matches => servers.set_serving(server_id),
-            PollOutcome::Failed => servers.suspend(server_id),
-            PollOutcome::Differs => {
-                // Durable before anything depends on it (RV4 #5).
-                journal
-                    .commit(&[Record::Quarantine {
-                        server_id: server_id.clone(),
-                        lockfile_digest: config.pins.digest.clone(),
-                    }])
-                    .map_err(|error| format!("journal: {error}"))?;
-                servers.quarantine(server_id)
-            }
-        };
-        applied.map_err(|error| format!("server states: {error}"))?;
+        // Nothing is served yet, so any failure stops the boot.
+        apply_poll(outcome, server_id, servers, journal, &config.pins.digest)?;
         log(&format!("pep-sidecar: server {server_id}: {outcome:?}"));
     }
     Ok(())
+}
+
+/// A request id for a poll or a scan: a ULID from `entropy` at the current time. `None` if
+/// either cannot be read, which fails that request.
+fn next_ulid(entropy: &mut fs::File) -> Option<String> {
+    let now = unix_now().ok()?.checked_mul(1000)?;
+    new_ulid(entropy, now).ok().map(encode_ulid)
+}
+
+/// Applies one poll's `outcome` to `server_id`, for the first polls and the pollers alike. A
+/// difference quarantines the server in memory first, so no call is forwarded to it after
+/// detection (G2), then journals the quarantine, fsynced (RV4 #5). What failed is returned for
+/// the caller to weigh: at boot nothing is served yet and any failure stops it; a poller logs
+/// it, because the quarantine still holds for this boot and the next boot polls again.
+fn apply_poll(
+    outcome: PollOutcome,
+    server_id: &str,
+    servers: &ServerStates,
+    journal: &JournalHandle,
+    lockfile_digest: &str,
+) -> Result<(), String> {
+    let state = |error: StoreError| format!("server states: {error}");
+    match outcome {
+        PollOutcome::Matches => servers.set_serving(server_id).map_err(state),
+        PollOutcome::Failed => servers.suspend(server_id).map_err(state),
+        PollOutcome::Differs => {
+            let applied = servers.quarantine(server_id).map_err(state);
+            let journaled = journal
+                .commit(&[Record::Quarantine {
+                    server_id: server_id.to_owned(),
+                    lockfile_digest: lockfile_digest.to_owned(),
+                }])
+                .map_err(|error| format!("quarantine not journaled: {error}"));
+            match (applied, journaled) {
+                (Err(state), Err(journal)) => Err(format!("{state}; {journal}")),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => Ok(()),
+            }
+        }
+    }
 }
 
 /// The fraction of `drift_poll_ms` a poller's wait may move by, either way (L1: ±20%).
@@ -644,10 +665,9 @@ fn jittered(interval: u64, entropy: &mut fs::File) -> Duration {
 }
 
 /// One poller thread per server (L1, RV4 #9), each with its own connection, so one slow server
-/// cannot delay another's detection past T. A difference quarantines the server in memory at
-/// once, then is journaled, fsynced (RV4 #5); if that write fails the quarantine still holds
-/// for this boot, and the next boot polls the server again. A quarantined server is never polled again: only
-/// a lockfile with a different digest lifts it, and that means a restart.
+/// cannot delay another's detection past T. Each outcome goes through [`apply_poll`]. A
+/// quarantined server is never polled again: only a lockfile with a different digest lifts it,
+/// and that means a restart.
 fn spawn_pollers(
     config: &Config,
     broker: &Arc<BrokerClient>,
@@ -682,37 +702,19 @@ fn spawn_pollers(
                     if servers.state(&server_id) == ServerState::Quarantined {
                         return;
                     }
-                    let mut next_id = || {
-                        let now = unix_now().ok()?.checked_mul(1000)?;
-                        new_ulid(&mut entropy, now).ok().map(encode_ulid)
-                    };
+                    let mut next_id = || next_ulid(&mut entropy);
                     let outcome = poll(&*broker, &server_id, &pinned, &mut next_id, deadline);
-                    let applied = match outcome {
-                        PollOutcome::Matches => servers.set_serving(&server_id),
-                        PollOutcome::Failed => servers.suspend(&server_id),
-                        PollOutcome::Differs => {
-                            // Refused at once, so no call is forwarded to it after detection
-                            // (G2), then made durable (RV4 #5). A crash between the two only
-                            // means the next boot polls it again.
-                            let applied = servers.quarantine(&server_id);
-                            let record = Record::Quarantine {
-                                server_id: server_id.clone(),
-                                lockfile_digest: digest.clone(),
-                            };
-                            if let Err(error) = journal.commit(&[record]) {
-                                log(&format!(
-                                    "pep-sidecar: server {server_id}: quarantine not journaled: {error}"
-                                ));
-                            }
-                            applied
-                        }
-                    };
-                    if let Err(error) = applied {
+                    // A crash before the quarantine is journaled only means the next boot polls
+                    // the server again.
+                    if let Err(error) = apply_poll(outcome, &server_id, &servers, &journal, &digest)
+                    {
                         log(&format!("pep-sidecar: server {server_id}: {error}"));
                     }
                     let now = servers.state(&server_id);
                     if now != last {
-                        log(&format!("pep-sidecar: server {server_id}: {outcome:?}, {now:?}"));
+                        log(&format!(
+                            "pep-sidecar: server {server_id}: {outcome:?}, {now:?}"
+                        ));
                         last = now;
                     }
                 }
@@ -726,4 +728,47 @@ fn spawn_pollers(
 fn check_ready(path: &Path) -> bool {
     load_config(path)
         .is_ok_and(|config| std::os::unix::net::UnixStream::connect(&config.agent.socket).is_ok())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_difference_quarantines_even_when_the_journal_refuses() {
+        let dir = std::env::temp_dir().join(format!("pep-apply-poll-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir(&dir).unwrap();
+        let (journal, _) =
+            Journal::open(&dir.join("journal.jsonl"), &dir.join("journal.lock")).unwrap();
+        let (journal, _writer) = spawn_writer(journal).unwrap();
+        let servers = ServerStates::empty();
+        apply_poll(PollOutcome::Matches, "a", &servers, &journal, "sha-256:x").unwrap();
+        assert_eq!(servers.state("a"), ServerState::Serving);
+        apply_poll(PollOutcome::Differs, "a", &servers, &journal, "sha-256:x").unwrap();
+        assert_eq!(servers.state("a"), ServerState::Quarantined);
+        // The journal now refuses every append, as after a failed fsync.
+        journal
+            .close(&Record::Stopped {
+                boot_id: "00000000-0000-4000-8000-000000000000".to_owned(),
+            })
+            .unwrap();
+        apply_poll(PollOutcome::Matches, "b", &servers, &journal, "sha-256:x").unwrap();
+        let error = apply_poll(PollOutcome::Differs, "b", &servers, &journal, "sha-256:x")
+            .expect_err("an unjournaled quarantine is reported");
+        assert!(error.starts_with("quarantine not journaled"), "{error}");
+        assert_eq!(
+            servers.state("b"),
+            ServerState::Quarantined,
+            "refused at once, journaled or not"
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
 }

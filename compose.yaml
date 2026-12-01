@@ -152,8 +152,10 @@ volumes:
   pep-ctl:      { driver: local, driver_opts: { type: tmpfs, device: tmpfs, o: "uid=20002,gid=20004,mode=2750" } }
   pep-pub:      { driver: local, driver_opts: { type: tmpfs, device: tmpfs, o: "uid=20002,gid=20003,mode=2750" } }
   pep-state:    {}             # on disk; owner 20002 and mode 0700 come from the image's /var/lib/pep
-  # A full pep-log stops calls (RV5), so size it at 2.5 x log.max_bytes or more: both logs, and their `.1`s.
-  pep-log:      { driver: local, driver_opts: { type: tmpfs, device: tmpfs, o: "uid=20002,gid=20007,mode=2750,size=256m" } }
+  # The decision log on disk (R-08), like the journal: owner 20002, group 20007 and mode 2750 come
+  # from the image's /var/log/pep. Rotation bounds it at 2.5 x log.max_bytes, both logs and their
+  # `.1`s; a full pep-log stops calls (RV5), so its disk needs that room, which check.py checks.
+  pep-log:      {}
   broker-state: {}             # 20003:20007, 2750, from the image
   tool-a-state: {}             # 20005:20007, 2750, from the image
   tool-b-state: {}             # 20008:20007, 2750, from the image

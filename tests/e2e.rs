@@ -466,9 +466,12 @@ impl World {
         settled
             .lines()
             .map(|line| {
-                jcs::parse_with(line.as_bytes(), &ParseOptions::definition())
+                let value = jcs::parse_with(line.as_bytes(), &ParseOptions::definition())
                     .unwrap()
-                    .value
+                    .value;
+                // R-15: every component writes its log lines canonical.
+                assert_eq!(value.to_canonical_string(), line, "{log}");
+                value
             })
             .collect()
     }

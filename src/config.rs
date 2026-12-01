@@ -763,9 +763,11 @@ fn limits_section(mut fields: Fields<'_>) -> Result<RuntimeLimits, LoadError> {
     Ok(limits)
 }
 
-/// Refuses invoice ids that differ only by case, in one intent or across intents. Invoice claims
-/// compare ids exactly (RV5 V1), so two spellings of one invoice in a case-insensitive store
-/// would count as two invoices. Only the operator's config can do this, so it is a load error.
+/// Refuses invoice ids that differ only by case, in one intent or across intents. An intent's
+/// entity check compares ids exactly (RV5 V1), so two spellings of one invoice in a
+/// case-insensitive store would be two invoices to it. Only the operator's config can do this, so
+/// it is a load error. The fold is [`crate::engine::claim_key`], the one PEP-wide claims and the
+/// unresolved set use, so a spelling changed between boots still meets an earlier boot's claim.
 fn check_invoice_spellings(
     intents: &BTreeMap<String, IntentConfig>,
     path: &str,
@@ -776,7 +778,9 @@ fn check_invoice_spellings(
             continue;
         };
         for id in ids {
-            let spelling = seen.entry(id.to_lowercase()).or_insert(id.as_str());
+            let spelling = seen
+                .entry(crate::engine::claim_key(id))
+                .or_insert(id.as_str());
             if *spelling != id.as_str() {
                 return Err(LoadError::at(
                     path,

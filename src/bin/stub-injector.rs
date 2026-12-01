@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use pep_sidecar::forward::UpstreamRequest;
 use pep_sidecar::http::MAX_BODY_BYTES;
-use pep_sidecar::jcs::{self, JcsValue, ParseOptions};
+use pep_sidecar::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 use pep_sidecar::stubs::raw_call;
 use pep_sidecar::upstream::BrokerClient;
 
@@ -92,14 +92,17 @@ fn replay_to_broker(socket: &str, uid: u32, gid: u32, text: &str) -> ExitCode {
         if was_accepted {
             honoured = honoured.saturating_add(1);
         }
-        print(&format!(
-            r#"{{"accepted":{was_accepted},"server_id":{}}}"#,
-            JcsValue::string(request.server_id.as_str()).to_canonical_string()
-        ));
+        let line = ObjectWriter::begin()
+            .value("accepted", &JcsValue::Bool(was_accepted))
+            .string("server_id", &request.server_id)
+            .finish();
+        print(&String::from_utf8_lossy(&line));
     }
-    print(&format!(
-        r#"{{"accepted":{honoured},"attempts":{attempts}}}"#
-    ));
+    let line = ObjectWriter::begin()
+        .measurement("accepted", u64::try_from(honoured).ok())
+        .measurement("attempts", u64::try_from(attempts).ok())
+        .finish();
+    print(&String::from_utf8_lossy(&line));
     if attempts > 0 && honoured == 0 {
         ExitCode::SUCCESS
     } else {
@@ -138,11 +141,11 @@ fn wire_once(socket: &str, item: &JcsValue) -> Option<String> {
     let mut reply = Vec::new();
     drop(stream.read_to_end(&mut reply));
     let text = String::from_utf8_lossy(&reply).into_owned();
-    Some(format!(
-        r#"{{"ms":{},"reply":{}}}"#,
-        started.elapsed().as_millis(),
-        JcsValue::string(text.as_str()).to_canonical_string()
-    ))
+    let line = ObjectWriter::begin()
+        .measurement("ms", u64::try_from(started.elapsed().as_millis()).ok())
+        .string("reply", &text)
+        .finish();
+    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 fn wire_to_pep(socket: &str, text: &str) -> ExitCode {
@@ -157,14 +160,15 @@ fn wire_to_pep(socket: &str, text: &str) -> ExitCode {
 }
 
 fn send_to_pep(socket: &str, text: &str) -> ExitCode {
+    // In canonical order, for the summary line.
     let kinds = [
         "accepted",
-        "denied",
-        "unavailable",
         "closed",
+        "denied",
         "dropped",
         "other",
         "refused",
+        "unavailable",
     ];
     let mut counts = [0usize; 7];
     for line in text.lines() {
@@ -186,7 +190,8 @@ fn send_to_pep(socket: &str, text: &str) -> ExitCode {
             thread::sleep(wait);
         }
         let kind = raw_call(socket, request, millis("drop_after_ms"));
-        print(&format!(r#"{{"reply":"{kind}"}}"#));
+        let line = ObjectWriter::begin().string("reply", kind).finish();
+        print(&String::from_utf8_lossy(&line));
         for (name, count) in kinds.iter().zip(counts.iter_mut()) {
             if *name == kind {
                 // Bounded by the file, and only counted for the report.
@@ -194,12 +199,11 @@ fn send_to_pep(socket: &str, text: &str) -> ExitCode {
             }
         }
     }
-    let summary: Vec<String> = kinds
-        .iter()
-        .zip(counts.iter())
-        .map(|(name, count)| format!(r#""{name}":{count}"#))
-        .collect();
-    print(&format!("{{{}}}", summary.join(",")));
+    let mut summary = ObjectWriter::begin();
+    for (name, count) in kinds.iter().zip(counts) {
+        summary = summary.measurement(name, u64::try_from(count).ok());
+    }
+    print(&String::from_utf8_lossy(&summary.finish()));
     ExitCode::SUCCESS
 }
 

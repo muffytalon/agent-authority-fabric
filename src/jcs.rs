@@ -402,6 +402,17 @@ impl JcsValue {
         JcsNumber::from_i64(value).map(Self::Number)
     }
 
+    /// A measurement or a count for a log line: the integer, or `null` past 2^53 - 1, where no
+    /// canonical integer exists. Never for a value a decision depends on, which must fail
+    /// instead (F-03).
+    #[must_use]
+    pub fn measurement(value: u64) -> Self {
+        i64::try_from(value)
+            .ok()
+            .and_then(Self::int)
+            .unwrap_or(Self::Null)
+    }
+
     /// The text, if this is a string.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
@@ -773,18 +784,160 @@ fn write_value(out: &mut String, value: &JcsValue) {
             }
             out.push(']');
         }
-        JcsValue::Object(object) => {
-            out.push('{');
-            for (index, (key, item)) in object.entries.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_string(out, key.as_str());
-                out.push(':');
-                write_value(out, item);
-            }
-            out.push('}');
+        JcsValue::Object(object) => write_object(out, object),
+    }
+}
+
+fn write_object(out: &mut String, object: &JcsObject) {
+    out.push('{');
+    for (index, (key, item)) in object.entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
+        write_string(out, key.as_str());
+        out.push(':');
+        write_value(out, item);
+    }
+    out.push('}');
+}
+
+/// `text` as a canonical JSON string, normalized to NFC first, appended to `out`.
+fn push_text(out: &mut Vec<u8>, text: &str) {
+    let mut encoded = String::new();
+    write_string(&mut encoded, &nfc(text.to_owned()));
+    out.extend_from_slice(encoded.as_bytes());
+}
+
+/// One canonical JSON object, written member by member straight into bytes, with no tree, so
+/// a reply costs no more than its bytes (R-15). Every object the PEP builds by hand goes
+/// through it, so escaping lives in one place: keys and strings go through the canonical
+/// string encoder after NFC, integers are safe by type, and a value given as bytes must
+/// already be canonical and is spliced as it is, so a tool's result is never parsed twice.
+///
+/// The caller adds members in canonical order: by UTF-16 code units, which for the ASCII keys
+/// the PEP writes is byte order. Nothing checks the order at run time, so nothing here can
+/// fail; instead each function that writes an object has a test that [`canonicalize`] leaves
+/// its output unchanged, hostile strings included.
+#[derive(Debug)]
+#[must_use]
+pub struct ObjectWriter {
+    out: Vec<u8>,
+    empty: bool,
+}
+
+impl ObjectWriter {
+    /// An object with no members yet.
+    pub fn begin() -> Self {
+        Self {
+            out: vec![b'{'],
+            empty: true,
+        }
+    }
+
+    /// Adds `key` with the string `value`.
+    pub fn string(mut self, key: &str, value: &str) -> Self {
+        self.key(key);
+        push_text(&mut self.out, value);
+        self
+    }
+
+    /// Adds `key` with the integer `value`. Every `i32` is a safe integer.
+    pub fn int(mut self, key: &str, value: i32) -> Self {
+        self.key(key);
+        self.out.extend_from_slice(value.to_string().as_bytes());
+        self
+    }
+
+    /// Adds `key` with the string `value`, or `null` if there is none.
+    pub fn string_or_null(self, key: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.string(key, value),
+            None => self.value(key, &JcsValue::Null),
+        }
+    }
+
+    /// Adds `key` with a measurement or a count ([`JcsValue::measurement`]), or `null` if
+    /// there is none.
+    pub fn measurement(self, key: &str, value: Option<u64>) -> Self {
+        let value = value.map_or(JcsValue::Null, JcsValue::measurement);
+        self.value(key, &value)
+    }
+
+    /// Adds `key` with `value`, written canonically.
+    pub fn value(mut self, key: &str, value: &JcsValue) -> Self {
+        self.key(key);
+        let mut text = String::new();
+        write_value(&mut text, value);
+        self.out.extend_from_slice(text.as_bytes());
+        self
+    }
+
+    /// Adds `key` with `object`, written canonically without first cloning it into a value.
+    pub fn object(mut self, key: &str, object: &JcsObject) -> Self {
+        self.key(key);
+        let mut text = String::new();
+        write_object(&mut text, object);
+        self.out.extend_from_slice(text.as_bytes());
+        self
+    }
+
+    /// Adds `key` with the object `inner` has written.
+    pub fn nested(self, key: &str, inner: Self) -> Self {
+        let inner = inner.finish();
+        self.canonical(key, &inner)
+    }
+
+    /// Adds `key` with `bytes`, which must already be canonical JSON. They are spliced as
+    /// they are, without a parse.
+    pub fn canonical(mut self, key: &str, bytes: &[u8]) -> Self {
+        self.key(key);
+        self.out.extend_from_slice(bytes);
+        self
+    }
+
+    /// Adds `key` with an array of strings.
+    pub fn strings<'a>(mut self, key: &str, items: impl IntoIterator<Item = &'a str>) -> Self {
+        self.key(key);
+        self.out.push(b'[');
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            push_text(&mut self.out, item);
+        }
+        self.out.push(b']');
+        self
+    }
+
+    /// Adds `key` with an array of `items`, each already canonical JSON and spliced as it is:
+    /// a value's canonical bytes, or an object another writer finished.
+    pub fn array<T: AsRef<[u8]>>(mut self, key: &str, items: impl IntoIterator<Item = T>) -> Self {
+        self.key(key);
+        self.out.push(b'[');
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            self.out.extend_from_slice(item.as_ref());
+        }
+        self.out.push(b']');
+        self
+    }
+
+    /// The finished object.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out.push(b'}');
+        self.out
+    }
+
+    fn key(&mut self, key: &str) {
+        if !self.empty {
+            self.out.push(b',');
+        }
+        self.empty = false;
+        push_text(&mut self.out, key);
+        self.out.push(b':');
     }
 }
 
@@ -1277,6 +1430,41 @@ impl Cursor<'_> {
     }
 }
 
+/// What the tests of every [`ObjectWriter`] user share (R-15).
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+pub(crate) mod hostile {
+    /// Text that hand-built JSON gets wrong: quotes and backslashes, every kind of control
+    /// character, the text of a lone-surrogate escape, and text that is not NFC (a combining
+    /// accent, the Angstrom sign), beside DEL, U+2028 and a character outside the BMP. No
+    /// noncharacters: the request profile refuses them on the way in.
+    pub(crate) const TEXT: [&str; 7] = [
+        "plain",
+        "a \"quoted\" \\ back\\slash",
+        "\u{0}\u{1}\u{8}\t\n\u{b}\u{c}\r\u{1f}",
+        r"\ud800 \udfff",
+        "e\u{301} \u{212b}",
+        "\u{7f}\u{2028}\u{2029}\u{1f600}",
+        "",
+    ];
+
+    /// Asserts that `bytes` are canonical JSON: [`super::canonicalize`] leaves them unchanged.
+    pub(crate) fn assert_canonical(bytes: &[u8]) {
+        let canonical = super::canonicalize(bytes)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(bytes)));
+        assert_eq!(
+            String::from_utf8_lossy(&canonical),
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1287,6 +1475,44 @@ impl Cursor<'_> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_object_writer_writes_canonical_json() {
+        for text in hostile::TEXT {
+            let params = parse(br#"{"y":1,"x":[2,"\u00e9"]}"#).unwrap();
+            let out = ObjectWriter::begin()
+                .int("a", i32::MIN)
+                .canonical("b", b"{}")
+                .array("c", [b"1".as_slice(), b"[]"])
+                .value("d", &JcsValue::string(text))
+                .nested("e", ObjectWriter::begin().string(text, text))
+                .object("f", params.as_object().unwrap())
+                .strings("g", [text, text])
+                .string("h", text)
+                .int("i", i32::MAX)
+                .measurement("j", Some(u64::MAX))
+                .measurement("k", None)
+                .measurement("l", Some(7))
+                .string_or_null("m", None)
+                .string_or_null("n", Some(text))
+                .finish();
+            hostile::assert_canonical(&out);
+        }
+        assert_eq!(JcsValue::measurement(u64::MAX), JcsValue::Null);
+        assert_eq!(JcsValue::measurement(1 << 53), JcsValue::Null);
+        assert_eq!(
+            JcsValue::measurement((1 << 53) - 1),
+            JcsValue::int((1 << 53) - 1).unwrap()
+        );
+        assert_eq!(ObjectWriter::begin().finish(), b"{}");
+        assert_eq!(
+            ObjectWriter::begin()
+                .string("e\u{301}", "\u{212b}")
+                .finish(),
+            "{\"\u{e9}\":\"\u{c5}\"}".as_bytes(),
+            "keys and strings are NFC"
+        );
+    }
 
     /// The six-character JSON escape for a UTF-16 code unit given in hex.
     fn u(hex: &str) -> String {

@@ -18,7 +18,7 @@
 use crate::config::{Fields, LoadError};
 use crate::engine::{Confidentiality, decode_ulid, encode_ulid};
 use crate::http::Status;
-use crate::jcs::{self, JcsValue};
+use crate::jcs::{self, JcsValue, ObjectWriter};
 
 /// The control socket's request target.
 pub const CONTROL_ENDPOINT: &str = "/control";
@@ -234,27 +234,22 @@ impl ControlReply {
 /// A successful reply around `result`, canonical JSON.
 #[must_use]
 pub fn ok(result: &[u8]) -> ControlReply {
-    let mut body = br#"{"result":"#.to_vec();
-    body.extend_from_slice(result);
-    body.push(b'}');
     ControlReply {
         status: Status::Ok,
-        body,
+        body: ObjectWriter::begin().canonical("result", result).finish(),
     }
 }
 
 /// The empty successful result.
 #[must_use]
 pub fn done() -> ControlReply {
-    ok(b"{}")
+    ok(&ObjectWriter::begin().finish())
 }
 
 /// An error reply: 400 for a bad request, 200 otherwise.
 #[must_use]
 pub fn error(error: &ControlError) -> ControlReply {
-    let mut body = br#"{"error":"#.to_vec();
-    body.extend_from_slice(&JcsValue::string(error.code()).to_canonical_bytes());
-    body.push(b'}');
+    let body = ObjectWriter::begin().string("error", error.code()).finish();
     let status = match error {
         ControlError::BadRequest(_) => Status::BadRequest,
         _ => Status::Ok,
@@ -272,13 +267,11 @@ pub fn started(eid: u128, token: &str, exp: u64) -> Result<ControlReply, Control
         .ok()
         .and_then(JcsValue::int)
         .ok_or(ControlError::Unavailable)?;
-    let mut result = br#"{"eid":"#.to_vec();
-    result.extend(JcsValue::string(encode_ulid(eid)).to_canonical_bytes());
-    result.extend_from_slice(br#","episode_token":"#);
-    result.extend(JcsValue::string(token).to_canonical_bytes());
-    result.extend_from_slice(br#","exp":"#);
-    result.extend(exp.to_canonical_bytes());
-    result.push(b'}');
+    let result = ObjectWriter::begin()
+        .string("eid", &encode_ulid(eid))
+        .string("episode_token", token)
+        .value("exp", &exp)
+        .finish();
     Ok(ok(&result))
 }
 
@@ -294,28 +287,19 @@ pub fn pending(payments: &[PendingPayment]) -> Result<ControlReply, ControlError
             .and_then(JcsValue::int)
             .ok_or(ControlError::Unavailable)
     };
-    let mut result = br#"{"approvals":["#.to_vec();
-    for (index, payment) in payments.iter().enumerate() {
-        if index > 0 {
-            result.push(b',');
-        }
-        result.extend_from_slice(br#"{"action_digest":"#);
-        result.extend(JcsValue::string(payment.action_digest.as_str()).to_canonical_bytes());
-        result.extend_from_slice(br#","amount_minor":"#);
-        result.extend(int(payment.amount_minor)?.to_canonical_bytes());
-        result.extend_from_slice(br#","currency":"#);
-        result.extend(JcsValue::string(payment.currency.as_str()).to_canonical_bytes());
-        result.extend_from_slice(br#","eid":"#);
-        result.extend(JcsValue::string(encode_ulid(payment.eid)).to_canonical_bytes());
-        result.extend_from_slice(br#","entity":"#);
-        result.extend(JcsValue::string(payment.entity.as_str()).to_canonical_bytes());
-        result.extend_from_slice(br#","rid":"#);
-        result.extend(int(payment.rid)?.to_canonical_bytes());
-        result.extend_from_slice(br#","tool":"#);
-        result.extend(JcsValue::string(payment.tool.as_str()).to_canonical_bytes());
-        result.push(b'}');
+    let mut approvals = Vec::new();
+    for payment in payments {
+        let approval = ObjectWriter::begin()
+            .string("action_digest", payment.action_digest.as_str())
+            .value("amount_minor", &int(payment.amount_minor)?)
+            .string("currency", payment.currency.as_str())
+            .string("eid", &encode_ulid(payment.eid))
+            .string("entity", payment.entity.as_str())
+            .value("rid", &int(payment.rid)?)
+            .string("tool", payment.tool.as_str());
+        approvals.push(approval.finish());
     }
-    result.extend_from_slice(b"]}");
+    let result = ObjectWriter::begin().array("approvals", approvals).finish();
     Ok(ok(&result))
 }
 
@@ -466,5 +450,32 @@ mod tests {
             Status::BadRequest
         );
         assert!(super::started(EID, "t", u64::MAX).is_err());
+    }
+
+    #[test]
+    fn replies_stay_canonical_for_hostile_text() {
+        // R-15: the bytes the hand-built versions wrote, then hostile text wherever text goes.
+        let payment = |text: &str| PendingPayment {
+            eid: EID,
+            rid: 2,
+            tool: text.to_owned(),
+            entity: text.to_owned(),
+            action_digest: text.to_owned(),
+            amount_minor: 60_000,
+            currency: text.to_owned(),
+        };
+        assert_eq!(
+            String::from_utf8(pending(&[payment("x")]).unwrap().body).unwrap(),
+            format!(
+                r#"{{"result":{{"approvals":[{{"action_digest":"x","amount_minor":60000,"currency":"x","eid":"{}","entity":"x","rid":2,"tool":"x"}}]}}}}"#,
+                eid()
+            )
+        );
+        assert_eq!(done().body, br#"{"result":{}}"#);
+        for text in jcs::hostile::TEXT {
+            let two = pending(&[payment(text), payment(text)]).unwrap();
+            jcs::hostile::assert_canonical(&two.body);
+            jcs::hostile::assert_canonical(&started(EID, text, 1).unwrap().body);
+        }
     }
 }

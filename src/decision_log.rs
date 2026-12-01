@@ -164,9 +164,11 @@ impl DecisionLog {
         })
     }
 
-    /// A log that records nothing, for tests.
+    /// A log that records nothing. Only tests can build it, so no configuration of the PEP can
+    /// run without the log that proves its decisions.
+    #[cfg(test)]
     #[must_use]
-    pub const fn disabled() -> Self {
+    pub(crate) const fn disabled() -> Self {
         Self {
             writer: None,
             noise: None,
@@ -270,6 +272,7 @@ impl Writer {
 /// Appends `line`, rotating first if it would pass the cap. `false` if it could not be written.
 fn write(writer: Option<&Mutex<Writer>>, line: &[u8]) -> bool {
     let Some(writer) = writer else {
+        // Only a test's disabled log has no writer ([`DecisionLog::disabled`]).
         return true;
     };
     let Ok(mut writer) = writer.lock() else {

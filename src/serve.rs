@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -40,6 +41,7 @@ use crate::pool::Pool;
 use crate::registry::{Admission, Registry};
 use crate::tokens::TokenError;
 use crate::upstream::{LegTimer, residence_us};
+use nix::sys::socket::{MsgFlags, recv};
 
 /// The agent socket's request target.
 pub const AGENT_ENDPOINT: &str = "/mcp";
@@ -157,9 +159,10 @@ pub fn warm_watchers(count: usize) -> io::Result<()> {
 /// How long the accept thread waits after a failed `accept`, so running out of file descriptors
 /// is no busy loop: the connection stays in the backlog until one is free.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// How long a connection has to send its request, or be answered, before a full pool may end it.
-/// Long enough for a handler to get the CPU on a loaded machine; a client that sends at once
-/// needs a fraction of it.
+/// How long after its accept a connection has to send its request before a full pool may end it.
+/// It only bounds a client that is silent: a connection whose bytes wait unread, or whose request
+/// has been read whole, is waiting on the PEP, which a loaded machine can delay by tens of
+/// milliseconds, and the pool never ends it for that.
 const EVICT_GRACE: Duration = Duration::from_millis(5);
 /// How often the accept thread looks again while it waits for a slot.
 const EXIT_WAIT: Duration = Duration::from_micros(200);
@@ -178,6 +181,8 @@ fn listener_is_broken(error: &io::Error) -> bool {
 /// How far a connection has got, for the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Progress {
+    /// Its whole request has been read, so what is left is the PEP's work.
+    Received,
     /// Its token was admitted, so what it asked for is about to run.
     Admitted,
     /// It has its answer, and only the close is left.
@@ -190,6 +195,7 @@ struct Evictable {
     ticket: usize,
     stream: UnixStream,
     accepted: Instant,
+    received: bool,
     answered: bool,
 }
 
@@ -198,8 +204,9 @@ struct Evictable {
 enum Eviction {
     /// It ended a connection.
     Ended,
-    /// Every connection it may end is younger than [`EVICT_GRACE`]: look again soon.
-    TooYoung,
+    /// None it may end yet: each is younger than [`EVICT_GRACE`], or is waiting on the PEP.
+    /// Look again soon.
+    NotYet,
     /// There is none to end.
     Nothing,
 }
@@ -222,6 +229,7 @@ impl Readers {
                 ticket,
                 stream: clone,
                 accepted: Instant::now(),
+                received: false,
                 answered: false,
             });
         }
@@ -239,6 +247,11 @@ impl Readers {
         };
         match progress {
             Progress::Admitted => drop(open.remove(index)),
+            Progress::Received => {
+                if let Some(entry) = open.get_mut(index) {
+                    entry.received = true;
+                }
+            }
             Progress::Answered => {
                 if let Some(entry) = open.get_mut(index) {
                     entry.answered = true;
@@ -255,17 +268,22 @@ impl Readers {
         }
     }
 
-    /// Ends one connection: one that has its answer if there is any, else the oldest, once it
-    /// has had [`EVICT_GRACE`] to send its request.
+    /// Ends one connection: one that has its answer if there is any, else the oldest that is
+    /// silent: it has had [`EVICT_GRACE`] to send its request, and nothing it sent waits unread
+    /// and no whole request has been read from it. A handler that has not yet had the CPU is the
+    /// PEP's delay, so its connection is never ended for it; otherwise a flood would end honest
+    /// connections whenever the machine is loaded.
     fn evict(&self) -> Eviction {
         let Ok(mut open) = self.open.lock() else {
             return Eviction::Nothing;
         };
         let answered = open.iter().position(|entry| entry.answered);
         let index = answered.or_else(|| {
-            open.front()
-                .filter(|oldest| oldest.accepted.elapsed() >= EVICT_GRACE)
-                .map(|_| 0)
+            open.iter().position(|entry| {
+                !entry.received
+                    && entry.accepted.elapsed() >= EVICT_GRACE
+                    && !bytes_wait(&entry.stream)
+            })
         });
         match index.and_then(|index| open.remove(index)) {
             Some(entry) => {
@@ -274,14 +292,24 @@ impl Readers {
                 Eviction::Ended
             }
             None if open.is_empty() => Eviction::Nothing,
-            None => Eviction::TooYoung,
+            None => Eviction::NotYet,
         }
     }
 }
 
+/// Whether bytes the client has sent wait unread on `stream`. The peek is per call
+/// (`MSG_DONTWAIT`), because `O_NONBLOCK` on the clone would also change the handler's stream,
+/// which shares its open file description; and it consumes nothing. An error or the end of the
+/// stream reads as nothing waiting.
+fn bytes_wait(stream: &UnixStream) -> bool {
+    let flags = MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT;
+    matches!(recv(stream.as_raw_fd(), &mut [0u8; 1], flags), Ok(1..))
+}
+
 /// Accepts agent connections and serves each on its own thread, at most `limit` at once, as U1
 /// says, with one difference: a full pool first ends a connection that has its answer, then the
-/// oldest whose token has not been admitted, once it has had [`EVICT_GRACE`]. So holding a slot
+/// oldest silent one whose token has not been admitted, once it has had [`EVICT_GRACE`] (see
+/// [`Readers::evict`]). So holding a slot
 /// takes a live token: one that has been admitted (a call in progress, a step-up wait included)
 /// is never ended, because ending it would release an honest payment, and with nothing to end, a
 /// new connection is closed unread (U1 step 0b). While a pool of young connections gets through
@@ -343,7 +371,7 @@ fn wait_for_slot(active: &AtomicUsize, readers: &Readers, limit: usize) -> bool 
                     continue;
                 }
                 Eviction::Nothing => return false,
-                Eviction::TooYoung => {}
+                Eviction::NotYet => {}
             }
         }
         if started.elapsed() >= EXIT_WAIT_MAX {
@@ -425,7 +453,12 @@ fn serve_agent_tracked(
         deadlines(context.read_timeout),
         context.caps,
     ) {
-        Ok(request) => request,
+        Ok(request) => {
+            // From here the time is the PEP's: the pool may no longer end this connection for
+            // its age. Admission below is still refused if the pool ended it before this.
+            let _ = track(Progress::Received);
+            request
+        }
         Err(error) => {
             if let Some(status) = error.reply() {
                 refused_at_door(&context.log, &error.to_string());
@@ -1257,14 +1290,78 @@ mod tests {
         let readers = Readers::default();
         let (_young_client, young) = UnixStream::pair().unwrap();
         readers.add(&young);
-        assert_eq!(readers.evict(), Eviction::TooYoung);
+        assert_eq!(readers.evict(), Eviction::NotYet);
         let (_answered_client, answered) = UnixStream::pair().unwrap();
         let ticket = readers.add(&answered);
         assert!(readers.progress(ticket, Progress::Answered));
         assert_eq!(readers.evict(), Eviction::Ended);
-        assert_eq!(readers.evict(), Eviction::TooYoung);
+        assert_eq!(readers.evict(), Eviction::NotYet);
         thread::sleep(EVICT_GRACE);
         assert_eq!(readers.evict(), Eviction::Ended);
+    }
+
+    #[test]
+    fn a_connection_waiting_on_the_pep_is_never_ended_for_its_age() {
+        // R-07: a client that sent at once, whose handler has not had the CPU, or whose request
+        // has been read but not yet admitted. The silent one behind them goes instead.
+        let readers = Readers::default();
+        let (mut sent_client, sent) = UnixStream::pair().unwrap();
+        sent_client.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+        readers.add(&sent);
+        let (_received_client, received) = UnixStream::pair().unwrap();
+        let received_ticket = readers.add(&received);
+        assert!(readers.progress(received_ticket, Progress::Received));
+        thread::sleep(EVICT_GRACE * 4);
+        assert_eq!(
+            readers.evict(),
+            Eviction::NotYet,
+            "unread bytes or a request read whole: the PEP is behind, not the client"
+        );
+        let (silent_client, silent) = UnixStream::pair().unwrap();
+        readers.add(&silent);
+        thread::sleep(EVICT_GRACE);
+        assert_eq!(readers.evict(), Eviction::Ended);
+        silent_client
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(
+            matches!((&silent_client).read(&mut [0u8; 1]), Ok(0)),
+            "the silent one is ended, though it is the youngest"
+        );
+        let mut peeked = [0u8; 4];
+        assert_eq!(
+            (&sent).read(&mut peeked).unwrap(),
+            4,
+            "the peek consumed nothing"
+        );
+        assert_eq!(&peeked, b"POST");
+        // Once its handler has read what was sent, a client that sends no more is silent.
+        let mut rest = [0u8; 64];
+        let _ = (&sent).read(&mut rest).unwrap();
+        assert_eq!(readers.evict(), Eviction::Ended);
+        assert_eq!(
+            readers.evict(),
+            Eviction::NotYet,
+            "the received one stays until admitted or answered"
+        );
+        assert!(readers.progress(received_ticket, Progress::Answered));
+        assert_eq!(readers.evict(), Eviction::Ended);
+        assert_eq!(readers.evict(), Eviction::Nothing);
+    }
+
+    #[test]
+    fn a_peer_that_has_gone_reads_as_silent() {
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(!bytes_wait(&server), "nothing sent");
+        (&client).write_all(b"x").unwrap();
+        assert!(bytes_wait(&server));
+        assert!(bytes_wait(&server), "a peek leaves it waiting");
+        let _ = (&server).read(&mut [0u8; 1]).unwrap();
+        drop(client);
+        assert!(
+            !bytes_wait(&server),
+            "the end of the stream is nothing waiting"
+        );
     }
 
     #[test]

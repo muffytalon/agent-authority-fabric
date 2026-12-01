@@ -40,7 +40,7 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 | F-03 to F-16 | Security invariants | CLAUDE.md §4; [invariants.md](invariants.md) |
 | G1 to G6 | Gate 1 criteria: containment attacks, rug pulls, replays, latency, supply chain, decisions | WEEK2_PLAN §0; [gate1.md](gate1.md) |
 | T | The drift detection window, 10 s | SPEC §4, L1 |
-| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2096-2156` |
+| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2108-2168` |
 
 ## Attack groups (WEEK2_PLAN §3)
 | Group | Is about |

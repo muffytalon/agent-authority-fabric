@@ -214,6 +214,26 @@ impl ArgSchema {
         Ok(Self { root })
     }
 
+    /// A schema that takes any object, for the engine's tests of its own role checks, which a
+    /// strict schema would otherwise answer first. Only tests can build it.
+    #[cfg(test)]
+    pub(crate) fn any_object() -> Self {
+        Self {
+            root: SchemaNode {
+                kind: SchemaType::Object,
+                properties: None,
+                required: BTreeSet::new(),
+                allowed: None,
+                min_length: None,
+                max_length: None,
+                minimum: None,
+                maximum: None,
+                min_items: None,
+                max_items: None,
+            },
+        }
+    }
+
     /// Whether `arguments` satisfies the schema.
     #[must_use]
     pub fn accepts(&self, arguments: &JcsValue) -> bool {

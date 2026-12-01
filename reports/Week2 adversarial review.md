@@ -3,7 +3,7 @@
 **Tree:** PR #1, `week2/step7-engine` at `9467f16` (69 commits, 124 files over `main` at `8d24598`). The Windows clone at `/mnt/c/.../agent-authority-fabric` is on `main` and holds none of the Week 2 build, so it was not the review target.
 **Date:** 2026-11-29.
 **Stance:** a skeptical CTO who assumes every green check is lying until shown otherwise. The code I wrote in earlier sessions (R1 (c), the pools, `warm_threads`, the JWS check and the G3 boot-second probe) gets no discount.
-**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree. R-04 (the G4 record) and R-06 (R1 (c) recorded as a trade-off) were fixed the same day. R-11 (G3 counts distinct inputs) and most of R-05 (50 of 63 attacks proven) followed on 2026-11-30 and 2026-12-01. All of them are in the "Fixed" section below. The other findings are open.
+**Status:** R-01, R-02 and R-03 were fixed on 2026-11-29, each with a test that fails on the reviewed tree. R-04 (the G4 record) and R-06 (R1 (c) recorded as a trade-off) were fixed the same day. R-11 (G3 counts distinct inputs) and most of R-05 (50 of 63 attacks proven) followed on 2026-11-30 and 2026-12-01, and R-07 to R-10 and R-12 to R-15 on 2026-12-01. All of them are in the "Fixed" section below. What is still open is the rest of R-05. The fixes for R-07 to R-15 came after the sabotage run of 2026-12-01, so that report describes the tree before them.
 **Method:** five rounds, one lens each. PR #1 has the largest possible blast radius (all of Week 2), so it gets every round ([docs/team/review-protocol.md](../docs/team/review-protocol.md)). Two findings were proven with new tests in a scratch copy of the tree (Appendix A); the rest cite the code.
 
 ## Verdict
@@ -140,6 +140,14 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-06 | `WEEK2_PLAN.md` Risks records R1 (c) as an invariant moved to meet G4: what can be lost, what keeps it closed, and the residual risk (no reconcile tool yet). The R1 decision points to it | Documentation; nothing to test |
 | R-05 (part) | `compose/sabotage.py` runs over all 63 attacks. Ten new switches remove the agent's AF_UNIX-only profile, its empty network namespace, its uid and capabilities (root with CAP_SYS_PTRACE and CAP_DAC_OVERRIDE), the lock and control directories' protection, the credential's absence, tool-a's credential check and `require_peer`. G1 counts only proven attacks (the owner's decision, 2026-11-30); C-EPI, C-FWD and C-RES remain | The sabotage run of 2026-12-01: the baseline held 63 of 63, 50 of 63 were proven, 59 of 59 results caught |
 | R-11 | `compose/kit.py` counts distinct inputs per class and fails a class with fewer than 10. Each token class first shows its live token is served (`allow:N` for the controls), then sends tokens from 10 distinct episodes. G3 counts only distinct inputs (the owner's decision, 2026-11-30) | G3 alone, 2026-11-30: 22 of 22 classes held, 0 of 718 accepted, **611 distinct**, so G3 is not met |
+| R-07 | A full pool ends only a silent connection: nothing it sent waits unread (a `recv` peek with `MSG_PEEK \| MSG_DONTWAIT`) and no whole request has been read from it (`Progress::Received`). A connection waiting on the PEP is never ended for its age | `serve::tests::a_connection_waiting_on_the_pep_is_never_ended_for_its_age`; on `3014c5a` such a connection was ended (Appendix B) |
+| R-08 | `pep-log` is a disk-backed named volume, owner 20002, group 20007, mode 2750 from the image's `/var/log/pep`; rotation bounds it at 2.5 x `log.max_bytes`. `compose/check.py` checks that it is not tmpfs and that its disk has that room | `check.py` on the fixed tree: every `pep-log` check passed, its records survived `docker restart` and `docker kill`. G4's first block with the log on disk met G4 in 7 of 10 runs (`reports/G4 runs.jsonl`) |
+| R-09 | `ToolPolicy.schema` is an `ArgSchema`, not an `Option`; only the engine's own tests build an any-object schema | The type: no tool can be built without one |
+| R-10 | `strip_params_meta` and `without_reserved` return `None` when an object cannot be rebuilt, and the broker then sends nothing and refuses the call. `src/stubs/drift.rs` keeps its fallback, in a stub that only builds drift | The existing strip and clean tests; no input reaches the failure path |
+| R-12 | Claims and the unresolved set key an entity by `engine::claim_key` (lowercase), the fold `config::check_invoice_spellings` uses | `engine::tests::a_respelled_invoice_meets_its_earlier_claim_and_block`; on `3014c5a` the respelled id was allowed and not blocked (Appendix B) |
+| R-13 | `DecisionLog::disabled()` is `#[cfg(test)] pub(crate)` | Compiling: no other caller can build it |
+| R-14 | One `apply_poll` for the first polls and the pollers: quarantine in memory, then journal; boot stops on any failure, a poller logs it | `tests::a_difference_quarantines_even_when_the_journal_refuses` (in `main.rs`) |
+| R-15 | `jcs::ObjectWriter` builds every hand-built JSON object outside test code: the replies in `mcp.rs` and `control.rs`, and the stubs' replies, records and log lines. `forward.rs` already built a tree, so F-16's bytes are unchanged | A test per converted file that `canonicalize` leaves the output unchanged for hostile text, beside its old bytes; the e2e worlds check every log line they read is canonical |
 
 ## Fix plan, in order
 
@@ -149,7 +157,6 @@ Each row is an attack I tried and the place it dies. Everything here held.
 | R-02 | S3 | Commit `Resumed`, then remove the marker. A marker that outlives a `Resumed` holds again. |
 | R-03 | S2 | Refuse to start when the agent's uid or gid equals the operator's or the broker's, unless the config explicitly says `"test_shared_uids": true`; e2e sets it. |
 | R-05 | S2 | Partly done: 50 of 63 proven. Still to build: switches for C-EPI (7, Registry::admit), C-FWD (3, the agent's _meta, id and headers carried upstream) and C-RES (3, read_upstream_reply and the broker's settle). |
-| R-07, R-08, R-09, R-10, R-12, R-13, R-14, R-15 | S3, S4 | In any order, each with a test that fails before the fix. |
 
 ## Appendix A: probes
 
@@ -175,4 +182,15 @@ fixture.journal.close(&Record::Stopped { boot_id: "00000000-0000-4000-8000-00000
 assert!(registry.resume(&host()).is_err());          // Err(Unavailable)
 assert!(!marker.exists());                           // already deleted
 assert_eq!(registry.start(&host(), "a").err(), Some(ControlError::NeedsResume)); // in memory only
+```
+
+## Appendix B: fail-before probes for R-07 and R-12
+
+Run on `3014c5a`, the tree before the fixes, with a probe test added to each module (`reports/gate1-logs/r07-r15/probes-3014c5a.patch`, local). Each probe passes only if the old code has the bug.
+
+```text
+PROBE R-12 (3014c5a): restore(INV-1001,1) then allows(inv-1001,1) = true; insert(INV-2002) then contains(inv-2002) = false
+test engine::tests::probe_r12_old_claims_miss_a_respelled_invoice ... ok
+PROBE R-07 (3014c5a): evict() of a connection whose request waits unread = Ended
+test serve::tests::probe_r07_old_evict_ends_a_connection_waiting_on_the_pep ... ok
 ```

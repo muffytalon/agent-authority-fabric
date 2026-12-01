@@ -47,6 +47,7 @@ RUN set -eu; \
         install -d -m 0755 -o 0 -g 0 "/roots/$image/run" "/roots/$image/usr/local/bin" "/roots/$image/etc"; \
     done; \
     install -d -m 0700 -o 20002 -g 20002 /roots/pep/var/lib/pep; \
+    install -d -m 2750 -o 20002 -g 20007 /roots/pep/var/log/pep; \
     install -d -m 2750 -o 20003 -g 20007 /roots/broker/var/lib/broker; \
     install -d -m 0700 -o 20001 -g 20001 /roots/probe/var/lib/load
 

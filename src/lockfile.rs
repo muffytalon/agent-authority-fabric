@@ -691,7 +691,7 @@ fn policy(
         amount_binding,
         max_result_bytes,
         max_result_nodes,
-        schema: Some(schema),
+        schema,
         step_up_over_minor,
     };
     Ok((policy, reads_stores))
@@ -1102,7 +1102,7 @@ mod tests {
         // The digest is the signed bytes' digest.
         assert_eq!(loaded.digest, jcs::digest(&canonical(&text)).unwrap());
         let pay = &loaded.pins.tools["pay"];
-        assert!(pay.schema.is_some());
+        assert_eq!(pay.schema.leaves().len(), pay.args.len());
         assert_eq!(pay.step_up_over_minor, None);
     }
 

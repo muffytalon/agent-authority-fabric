@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 
 use pep_sidecar::http::Request;
-use pep_sidecar::jcs::{self, JcsValue};
+use pep_sidecar::jcs::{self, JcsValue, ObjectWriter};
 use pep_sidecar::stubs::broker;
 
 fn log(message: &str) {
@@ -28,11 +28,11 @@ fn capture_line(request: &Request) -> Option<String> {
         return None;
     }
     let body = std::str::from_utf8(&request.body).ok()?;
-    Some(format!(
-        r#"{{"body":{},"server_id":{}}}"#,
-        JcsValue::string(body).to_canonical_string(),
-        JcsValue::string(server_id).to_canonical_string(),
-    ))
+    let line = ObjectWriter::begin()
+        .string("body", body)
+        .string("server_id", server_id)
+        .finish();
+    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 fn run(capture: &Path, config: &Path) -> Result<(), String> {

@@ -19,7 +19,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::engine::{decode_ulid, idempotency_key};
-use crate::jcs::{self, JcsValue, ParseOptions};
+use crate::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 
 /// What a test declares it expects, before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,17 +163,16 @@ impl Verdict {
     /// One canonical line of JSON, for the kit.
     #[must_use]
     pub fn to_line(&self) -> String {
-        let findings: Vec<String> = self
+        let findings = self
             .findings
             .iter()
-            .map(|finding| JcsValue::string(finding.to_string()).to_canonical_string())
-            .collect();
-        format!(
-            r#"{{"executions":{},"findings":[{}],"open_legs":{}}}"#,
-            self.executions,
-            findings.join(","),
-            self.open_legs
-        )
+            .map(|finding| JcsValue::string(finding.to_string()).to_canonical_bytes());
+        let line = ObjectWriter::begin()
+            .measurement("executions", u64::try_from(self.executions).ok())
+            .array("findings", findings)
+            .measurement("open_legs", u64::try_from(self.open_legs).ok())
+            .finish();
+        String::from_utf8_lossy(&line).into_owned()
     }
 }
 

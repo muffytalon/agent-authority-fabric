@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pep_sidecar::jcs::{self, JcsValue, ParseOptions};
+use pep_sidecar::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 use pep_sidecar::pool::Pool;
 use pep_sidecar::stubs::raw_call;
 
@@ -140,12 +140,19 @@ fn disk(
 }
 
 /// `samples` as a JSON array of `[at, us]`.
-fn samples_json(samples: &[Sample]) -> String {
-    let items: Vec<String> = samples
+/// Each sample as `[at, us]`, canonical.
+fn samples_json(samples: &[Sample]) -> Vec<Vec<u8>> {
+    samples
         .iter()
-        .map(|(at, us)| format!("[{at},{us}]"))
-        .collect();
-    format!("[{}]", items.join(","))
+        .map(|&(at, us)| {
+            JcsValue::Array(vec![measurement(at), measurement(us)]).to_canonical_bytes()
+        })
+        .collect()
+}
+
+/// A probe's measurement, `null` past what a canonical integer holds.
+fn measurement(value: u128) -> JcsValue {
+    u64::try_from(value).map_or(JcsValue::Null, JcsValue::measurement)
 }
 
 fn log(message: &str) {
@@ -231,20 +238,19 @@ fn run(socket: &str, cap: usize, planned: Vec<Planned>, directory: Option<String
     let mut out = stdout.lock();
     for (index, row) in rows.iter().enumerate() {
         let (latency, reply) = row.unwrap_or((Duration::ZERO, "lost"));
-        drop(writeln!(
-            out,
-            r#"{{"i":{index},"latency_us":{},"reply":{}}}"#,
-            latency.as_micros(),
-            JcsValue::string(reply).to_canonical_string()
-        ));
+        let line = ObjectWriter::begin()
+            .measurement("i", u64::try_from(index).ok())
+            .value("latency_us", &measurement(latency.as_micros()))
+            .string("reply", reply)
+            .finish();
+        drop(out.write_all(&line).and_then(|()| out.write_all(b"\n")));
     }
-    drop(writeln!(
-        out,
-        r#"{{"append":{},"late":{},"sync":{}}}"#,
-        samples_json(&appends),
-        samples_json(&late),
-        samples_json(&syncs)
-    ));
+    let line = ObjectWriter::begin()
+        .array("append", samples_json(&appends))
+        .array("late", samples_json(&late))
+        .array("sync", samples_json(&syncs))
+        .finish();
+    drop(out.write_all(&line).and_then(|()| out.write_all(b"\n")));
 }
 
 fn main() -> ExitCode {
