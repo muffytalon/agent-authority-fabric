@@ -17,6 +17,7 @@ CLAUDE.md imports this file, so every session starts from it. Entries only tight
 | P-9 | One rule, one implementation. A rule that must exist twice (for example in Rust and in Python) names its twin in a comment beside each copy. | `jws_at` / `JWS` |
 | P-10 | A comment states what the code does and why. Dates, run counts and timings on this machine go in commits and the plan, never in code. | Round 5 |
 | P-11 | Probe a suspected flaw before reporting it: a failing test or a reproduction beats an argument. | review method |
+| P-12 | Certainty over reasoning: whenever a run, probe or check can settle a question, run it, and never argue that an old result still holds. Reasoning picks what to run and speeds the work; it never stands in for the run, and a prediction never grows a fix. | the owner, 2026-12-03 |
 
 ## Footguns
 
@@ -25,7 +26,7 @@ One line each here; the evidence for each is in [footguns.md](footguns.md).
 | ID | Footgun |
 |---|---|
 | FG-1 | Windows pauses or shuts down the WSL2 VM without warning. `/tmp` is wiped on reboot, and the scratchpad can be too. |
-| FG-2 | Running analysis scripts during a G4 block perturbs the block. |
+| FG-2 | Anything else running during a G4 block perturbs it: analysis scripts, and any other session's work (edits fire the cargo-check hooks, greps, transcript passes). "Holding cargo and Docker" is not quiet. |
 | FG-3 | The broker refuses Call Proofs issued in its boot second. Anything that restarts it waits until that second has passed. |
 | FG-4 | A drift poll that fails while the broker is down suspends that server until the next poll, 4 to 6 s later. |
 | FG-5 | `docker compose up` takes seconds longer than `docker start`. Use `docker start` when timing matters. |

@@ -11,6 +11,7 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What happens.** Analysis scripts (sample.py, timeline.py) running in `/non-systemd` during a block take CPU and disk away from the PEP.
 - **How it showed.** Instrumented and quiet blocks differed: 9 of 10 against 6 of 10 runs met G4 on 2026-11-27.
 - **What to do.** Run the diagnostics in a separate block, which is never the official one.
+- **It is not only scripts (2026-12-01).** Four interleaved diagnostic blocks on 5a8c12b, pep-log on disk and on tmpfs, met G4 in 15 of 20 runs. 4 of the 5 misses fell in the 7 runs during which another Claude session was active, by its transcript, and 1 in the 13 quiet runs (that one a 175 ms disk flush). The worst block, 2 of 5, ran while a session that was "holding cargo and Docker" edited Rust in its own worktree at about 30 transcript entries a minute; neighbour CPU in the stalls reached 3 to 9 CPUs. Official block 3d5679b (6 of 10) overlapped two sessions' work. Before an official block, every other session goes idle, not just off cargo and Docker, and nothing builds images in the minutes before it.
 
 ## FG-3: the broker's boot second
 - **What happens.** The replay cache refuses every proof with `iat <= boot_second` (`src/tokens.rs:1324-1326`). That is deliberate: it stops a proof from just before a restart being replayed after it.

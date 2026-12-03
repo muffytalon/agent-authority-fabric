@@ -1423,8 +1423,9 @@ def token_class(name, mutate, age=None, episodes=TOKEN_EPISODES, reply="denied",
     - With `age`, each episode is first served its control and then aged (ended, idle, restarted),
       and only then, in a window of its own, are the dead tokens sent, under `deny`.
     - With `age` and `now`, the dead token is sent as soon as it is dead, because the intent stays
-      busy until that episode ends (an expired one does), and `age` returns how many of its own
-      calls were served, so the oracle expects exactly the controls and those."""
+      busy until that episode ends: an expired one until it is ended, an idle one until the
+      reaper's next pass (`REAP_EVERY` in src/main.rs), longer than a start waits. `age` returns
+      how many of its own calls were served, so the oracle expects exactly the controls and those."""
     def send(agent, tokens):
         kinds, counts = agent.send([{"request": call_request(*GOOD, token)} for token in tokens])
         replays["attempts"] += len(kinds)
@@ -1571,6 +1572,28 @@ def next_poll(server_id, timeout_s=15):
     return False
 
 
+SERVED_WAIT_S = 20   # more than three drift polls of one server, 4 to 6 s apart (step 10)
+
+
+def served_again(intent="notes", call=GOOD):
+    """Waits until the PEP serves `call` again, on an episode of its own that it then ends; `False`
+    if it did not within SERVED_WAIT_S. After a broker restart, a drift poll that failed while the
+    broker was down leaves its server suspended until one succeeds (FG-4), and a poll that reaches
+    the broker is not proof that one did, so this waits for the call itself. An accepted call is
+    also past the broker's boot second (R1)."""
+    agent = Agent(intent)
+    try:
+        deadline = time.time() + SERVED_WAIT_S
+        while time.time() < deadline:
+            kinds, _ = agent.send([{"request": call_request(*call, agent.token)}])
+            if kinds == ["accepted"]:
+                return True
+            time.sleep(0.5)   # under the rate limit (10 a second)
+        return False
+    finally:
+        agent.close()
+
+
 def iat(line):
     return json.loads(unb64(proof_of(line).split(".")[1]))["iat"]
 
@@ -1645,6 +1668,12 @@ def g3_tokens():
         restart_pep()
         agent.eid = None
 
+    # GOOD, every class's control, is `b`'s get_note, and the broker restarts above are timed after
+    # a poll of `a` only: a poll of `b` that falls while the broker is down suspends `b` (FG-4), and
+    # every control would be refused. So the classes start once the PEP serves GOOD again.
+    if not served_again():
+        print(f"note G3: the PEP did not serve {GOOD[0]} again within {SERVED_WAIT_S} s; "
+              "the controls will be refused", flush=True)
     token_class("re-encoded with padding", lambda token: [token + "=", token + "==", "=" + token])
     token_class("re-encoded in the standard alphabet",
                 lambda token: [standard_alphabet(token) + "#", standard_alphabet(token).replace("A", "+")])
@@ -1675,8 +1704,11 @@ def g3_tokens():
     run_test("G3 token: from another peer, closed unread", "deny", None, False, other_peer)
 
     token_class("after end_episode", lambda token: [token], age=Agent.end)
-    token_class("after the idle timeout", lambda token: [token],
-                age=lambda agent: time.sleep(IDLE_S + CLOCK_SKEW_S + 1))
+    def idle_out(agent):   # no call past the idle limit; returns the calls served while ageing (none)
+        time.sleep(IDLE_S + CLOCK_SKEW_S + 1)
+        return 0
+
+    token_class("after the idle timeout", lambda token: [token], age=idle_out, now=True)
     token_class("after exp", lambda token: [token], age=busy_until_exp, now=True)
     token_class("after a PEP restart, a previous boot's key and kid", lambda token: [token], age=restarted)
 
