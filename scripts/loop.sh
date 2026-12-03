@@ -46,6 +46,14 @@ STEPS=(
 run_steps() {   # $1: the directory to test in; $2: the log
     local dir=$1 log=$2 rc=0 i start
     export CARGO_TARGET_DIR="$HOME/.cargo-target/pep-sidecar" RUSTFLAGS='-D warnings' CARGO_TERM_COLOR=never
+    # Every checkout of the crate builds into that one directory, and cargo hashes a path package
+    # relative to its root, so two checkouts build the same artifacts and cargo tells them apart
+    # only by mtime. Touch every Rust source here, so this run builds this tree and never runs
+    # another checkout's newer build (R-24, FG-15). Without the touch, no step runs.
+    if ! find "$dir" \( -name target -o -name .git \) -prune -o -type f -name '*.rs' -exec touch -- {} +; then
+        echo "loop: the sources could not be touched, so cargo could run another checkout's build; nothing ran"
+        return 1
+    fi
     for i in "${!STEPS[@]}"; do
         start=$SECONDS
         printf '\n=== %d/8: %s\n' $((i + 1)) "${STEPS[$i]}" >>"$log"

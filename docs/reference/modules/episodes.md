@@ -27,7 +27,7 @@
 ## `src/tokens.rs`: JWS, proofs and the replay cache
 | Symbol | Line | Contract |
 |---|---|---|
-| `mint_episode_token`, `admit_minted_episode` | `:728`, `:793` | ES256, `typ: pep-episode+jwt`; the claims checked are peer uid, epoch, idle time and expiry |
-| `issue_call_proof`, `verify_call_proof` | `:1196`, `:1237` | `typ: pep-callproof+jwt`, 60 s; strict base64url and low-S |
-| `ReplayCache`, `admit` | `:1276`, `:1324` | Keyed by `jti`; refuses `iat <= boot_second` (`:1325`); a full cache refuses |
+| `mint_episode_token`, `admit_minted_episode` | `:729`, `:794` | ES256, `typ: pep-episode+jwt`; the claims checked are peer uid, epoch, idle time and expiry |
+| `issue_call_proof`, `verify_call_proof` | `:1197`, `:1238` | `typ: pep-callproof+jwt`, 60 s; strict base64url and low-S |
+| `ReplayCache`, `admit` | `:1277`, `:1325` | Keyed by `jti`; refuses `iat <= boot_second` (`:1325`); a full cache refuses |
 | `os_entropy` | `:249` | `/dev/urandom`; never getrandom (G5) |

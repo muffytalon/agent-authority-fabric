@@ -723,8 +723,6 @@ impl InMemoryLabelStore {
     }
 }
 
-impl InMemoryLabelStore {}
-
 fn fits_in(
     entries: &BTreeMap<TaintIndex, StoredLabel>,
     capacity: usize,
@@ -3084,7 +3082,8 @@ fn g_amount(
     if amount > limits.per_call_max_minor {
         return Err(fail(PolicyError::PerCallMaxExceeded));
     }
-    let witness = witness.ok_or_else(|| deny(GuardId::Prov, PolicyError::ProvenanceMissing))?;
+    // G_prov gives every payment a witness; without one, the amount is bound to nothing (F-14).
+    let witness = witness.ok_or_else(|| fail(PolicyError::AmountNotBound))?;
     let bound = witness
         .amount
         .is_some_and(|leaf| leaf.value.as_i64().is_some() && leaf.value == **amount_value);
@@ -8057,5 +8056,26 @@ mod tests {
             payment_inputs(&read_only, None, None, None),
             Ok(None)
         ));
+    }
+
+    /// `G_prov` gives every payment a witness, so `G_amount` never meets one without; if it did,
+    /// the denial would still be `G_amount`'s own (review R-21).
+    #[test]
+    fn an_amount_with_no_witness_is_denied_by_g_amount() {
+        let amount = JcsValue::int(100).unwrap();
+        let roles = RoleArgs {
+            amounts: vec![&amount],
+            currencies: Vec::new(),
+            entities: Vec::new(),
+            destinations: Vec::new(),
+            store_uris: Vec::new(),
+            store_keys: Vec::new(),
+            store_writes: Vec::new(),
+            data: Vec::new(),
+        };
+        assert_eq!(
+            g_amount(&limits("EUR"), &pay_invoice(), &roles, None).err(),
+            Some(deny(GuardId::Amount, PolicyError::AmountNotBound))
+        );
     }
 }

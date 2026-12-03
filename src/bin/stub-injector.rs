@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use pep_sidecar::forward::UpstreamRequest;
 use pep_sidecar::http::MAX_BODY_BYTES;
 use pep_sidecar::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::stubs::raw_call;
 use pep_sidecar::upstream::BrokerClient;
 
@@ -40,10 +41,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `wire` waits for the PEP to close: longer than any deadline it is there to see.
 const WIRE_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "stub-injector: {message}"));
-}
+const LOG: Stderr = Stderr::named("stub-injector");
 
 fn print(line: &str) {
     let stdout = io::stdout();
@@ -83,7 +81,7 @@ fn replay_to_broker(socket: &str, uid: u32, gid: u32, text: &str) -> ExitCode {
     let mut honoured = 0usize;
     for line in text.lines() {
         let Some(request) = broker_request(line) else {
-            log("a capture line cannot be read");
+            LOG.line("a capture line cannot be read");
             return ExitCode::from(2);
         };
         // Bounded by the file, and only counted for the report.
@@ -151,7 +149,7 @@ fn wire_once(socket: &str, item: &JcsValue) -> Option<String> {
 fn wire_to_pep(socket: &str, text: &str) -> ExitCode {
     for line in text.lines() {
         let Some(row) = parsed(line).and_then(|item| wire_once(socket, &item)) else {
-            log("a line cannot be read, or the socket refused it");
+            LOG.line("a line cannot be read, or the socket refused it");
             return ExitCode::from(2);
         };
         print(&row);
@@ -173,11 +171,11 @@ fn send_to_pep(socket: &str, text: &str) -> ExitCode {
     let mut counts = [0usize; 7];
     for line in text.lines() {
         let Some(item) = parsed(line) else {
-            log("a line cannot be read");
+            LOG.line("a line cannot be read");
             return ExitCode::from(2);
         };
         let Some(request) = item.get("request").and_then(JcsValue::as_str) else {
-            log("a line has no request");
+            LOG.line("a line has no request");
             return ExitCode::from(2);
         };
         let millis = |key: &str| {
@@ -220,7 +218,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let usage = || {
-        log("usage: stub-injector broker SOCKET UID GID FILE | pep SOCKET FILE | wire SOCKET FILE");
+        LOG.line(
+            "usage: stub-injector broker SOCKET UID GID FILE | pep SOCKET FILE | wire SOCKET FILE",
+        );
         ExitCode::from(2)
     };
     match refs.as_slice() {

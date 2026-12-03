@@ -57,6 +57,7 @@ use pep_sidecar::registry::{Registry, RegistryConfig, connection_share, new_ulid
 use pep_sidecar::serve::{
     self, AgentContext, ControlContext, accept_agents, accept_loop, serve_control,
 };
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::tokens::{Es256Signer, os_entropy, unix_now};
 use pep_sidecar::upstream::{self, BrokerClient, MAX_PENDING_CONNECTS};
 
@@ -81,13 +82,13 @@ fn main() -> ExitCode {
             return match lock_scan(Path::new(config), Path::new(draft)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    log(&format!("pep-sidecar lock-scan: {error}"));
+                    LOG.line(&format!("pep-sidecar lock-scan: {error}"));
                     ExitCode::FAILURE
                 }
             };
         }
         _ => {
-            log("usage: pep-sidecar [--check] CONFIG | pep-sidecar lock-scan CONFIG DRAFT");
+            LOG.line("usage: pep-sidecar [--check] CONFIG | pep-sidecar lock-scan CONFIG DRAFT");
             return ExitCode::from(2);
         }
     };
@@ -102,18 +103,14 @@ fn main() -> ExitCode {
     match run(Path::new(path)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log(&format!("pep-sidecar: {error}"));
+            LOG.line(&format!("pep-sidecar: {error}"));
             ExitCode::FAILURE
         }
     }
 }
 
 /// One line to stderr.
-fn log(message: &str) {
-    let stderr = io::stderr();
-    let mut lock = stderr.lock();
-    drop(writeln!(lock, "{message}"));
-}
+const LOG: Stderr = Stderr::BARE;
 
 fn millis(duration_ms: u64) -> Duration {
     Duration::from_millis(duration_ms)
@@ -151,7 +148,7 @@ fn run(path: &Path) -> Result<(), String> {
     // refused one with the operator's or the broker's uid. Only a test config, which runs every
     // component as one user, may allow either.
     if config.test_shared_uids {
-        log(
+        LOG.line(
             "pep-sidecar: warning: test_shared_uids is set, so the agent may share a uid with the \
              operator, the broker or the PEP; never use this outside tests",
         );
@@ -172,14 +169,14 @@ fn run(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("journal: {error}"))?;
     let hole = journal.hole().map(Path::to_path_buf);
     if let Some(kept) = &hole {
-        log(&format!(
+        LOG.line(&format!(
             "pep-sidecar: the journal had a hole: a page never reached the disk while a later one \
              did, so only the records before it replay; the file as found is kept at {}",
             kept.display()
         ));
     }
     let replayed = replay(&records).map_err(|error| format!("journal: {error}"))?;
-    log(&format!(
+    LOG.line(&format!(
         "pep-sidecar: journal replayed: {} records, {} unresolved entities",
         records.len(),
         replayed.unresolved.len()
@@ -192,7 +189,7 @@ fn run(path: &Path) -> Result<(), String> {
     let (journal, _writer) = if boot_id.is_some() {
         spawn_writer_syncing_behind(journal)
     } else {
-        log("pep-sidecar: no kernel boot id: every forward waits for its fsync");
+        LOG.line("pep-sidecar: no kernel boot id: every forward waits for its fsync");
         spawn_writer(journal)
     }
     .map_err(|error| format!("journal writer: {error}"))?;
@@ -324,7 +321,7 @@ fn run(path: &Path) -> Result<(), String> {
         (None, false) => None,
     };
     if let Some((why, previous)) = why {
-        log(&format!(
+        LOG.line(&format!(
             "pep-sidecar: {why}, so its last journal records may be lost; no episode starts \
              until the operator checks its payments against the broker's log and its writes \
              against the tools, then sends `resume`"
@@ -365,7 +362,7 @@ fn run(path: &Path) -> Result<(), String> {
                 thread::sleep(REAP_EVERY);
                 if let Ok(now) = unix_now() {
                     for eid in reaper.reap(&reaper_host, now) {
-                        log(&format!(
+                        LOG.line(&format!(
                             "pep-sidecar: episode {} ended idle",
                             encode_ulid(eid)
                         ));
@@ -402,7 +399,7 @@ fn run(path: &Path) -> Result<(), String> {
         now: unix_now,
         log: decisions,
     };
-    log("pep-sidecar: serving");
+    LOG.line("pep-sidecar: serving");
     let connections = limits.connections;
     thread::Builder::new()
         .name("agent".to_owned())
@@ -413,7 +410,7 @@ fn run(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("agent thread: {error}"))?;
     match stop.recv() {
         Ok(Ending::Signalled(signal)) => {
-            log(&format!(
+            LOG.line(&format!(
                 "pep-sidecar: stopped cleanly on {}",
                 signal.as_str()
             ));
@@ -438,7 +435,7 @@ fn spawn_signal_thread(
             let signal = match stop_signals().wait() {
                 Ok(signal) => signal,
                 Err(error) => {
-                    log(&format!("pep-sidecar: waiting for signals failed: {error}"));
+                    LOG.line(&format!("pep-sidecar: waiting for signals failed: {error}"));
                     return;
                 }
             };
@@ -450,7 +447,7 @@ fn spawn_signal_thread(
             let ending = match closed {
                 Ok(()) => Ending::Signalled(signal),
                 Err(error) => {
-                    log(&format!(
+                    LOG.line(&format!(
                         "pep-sidecar: the clean stop could not be journaled, so a next run on \
                          another kernel will wait for `resume`: {error}"
                     ));
@@ -592,7 +589,7 @@ fn first_polls(
     let mut next_id = || next_ulid(entropy);
     for (server_id, pinned) in &config.pins.servers {
         if servers.state(server_id) == ServerState::Quarantined {
-            log(&format!(
+            LOG.line(&format!(
                 "pep-sidecar: server {server_id}: quarantined (journal)"
             ));
             continue;
@@ -600,7 +597,7 @@ fn first_polls(
         let outcome = poll(broker, server_id, pinned, &mut next_id, deadline);
         // Nothing is served yet, so any failure stops the boot.
         apply_poll(outcome, server_id, servers, journal, &config.pins.digest)?;
-        log(&format!("pep-sidecar: server {server_id}: {outcome:?}"));
+        LOG.line(&format!("pep-sidecar: server {server_id}: {outcome:?}"));
     }
     Ok(())
 }
@@ -691,7 +688,7 @@ fn spawn_pollers(
                     // With no entropy there are no request ids, so no polls: fail closed.
                     // A poisoned lock already reads as quarantined.
                     let _ = servers.suspend(&server_id);
-                    log(&format!(
+                    LOG.line(&format!(
                         "pep-sidecar: server {server_id}: no entropy, suspended for good"
                     ));
                     return;
@@ -708,11 +705,11 @@ fn spawn_pollers(
                     // the server again.
                     if let Err(error) = apply_poll(outcome, &server_id, &servers, &journal, &digest)
                     {
-                        log(&format!("pep-sidecar: server {server_id}: {error}"));
+                        LOG.line(&format!("pep-sidecar: server {server_id}: {error}"));
                     }
                     let now = servers.state(&server_id);
                     if now != last {
-                        log(&format!(
+                        LOG.line(&format!(
                             "pep-sidecar: server {server_id}: {outcome:?}, {now:?}"
                         ));
                         last = now;

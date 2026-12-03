@@ -18,7 +18,7 @@ A map of the Week 2 build. Each level adds detail, and every claim points at cod
 | [modules/episodes.md](modules/episodes.md) | `src/registry.rs`, `src/actor.rs`, `src/control.rs`, `src/tokens.rs` |
 | [modules/journal.md](modules/journal.md) | `src/journal.rs`: R1, replay, the boot hold |
 | [modules/upstream.md](modules/upstream.md) | `src/forward.rs`, `src/upstream.rs`, `src/poll.rs`, `src/lockfile.rs`, `src/schema.rs`, `src/stubs/broker.rs` |
-| [modules/runtime.md](modules/runtime.md) | `src/main.rs` boot, `src/config.rs`, `src/decision_log.rs`, `src/peercred.rs`, `src/pool.rs`, `src/jcs.rs` |
+| [modules/runtime.md](modules/runtime.md) | `src/main.rs` boot, `src/config.rs`, `src/decision_log.rs`, `src/peercred.rs`, `src/pool.rs`, `src/jcs.rs`, `src/stderr.rs` |
 | [modules/harness.md](modules/harness.md) | `src/stubs/`, `src/bin/`, `tests/`, `compose/` |
 
 ## L3 runbooks

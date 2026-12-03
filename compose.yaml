@@ -26,11 +26,13 @@ x-hardened: &hardened
   network_mode: "none"
 
 services:
-  oracle:                      # holds pep-log mounted across PEP restarts (RV4 #10); step 9 joins the logs
+  oracle:                      # parks with every log mounted read-only; the kit joins them in it (step 9)
     <<: *hardened
     build: { context: ., target: oracle }
     image: pep-gate1/oracle:dev
     user: "20006:20007"        # 20007 is the log group every log directory grants read to
+    pids_limit: 64             # one judge at a time, each over one test's window (compose/kit.py)
+    mem_limit: 256m
     volumes:
       - { type: volume, source: pep-log,      target: /logs/pep,    read_only: true }
       - { type: volume, source: broker-state, target: /logs/broker, read_only: true }
@@ -44,6 +46,10 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]     # Docker's default seccomp: tool servers need inet
+    # A thread per connection, and the broker holds at most its 64 `connections` at once, each
+    # with a request of at most 1 MiB. tool-b inherits both limits.
+    pids_limit: 256
+    mem_limit: 512m
     networks: [tools_a]
     volumes:
       - { type: volume, source: tool-a-state, target: /var/lib/tool }
@@ -73,6 +79,13 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]     # needs inet to reach the tool servers
+    # About two threads per connection (config/broker: 64), one serving it and one connecting
+    # upstream. A call holds its request (at most 1 MiB) and the tool's reply (at most 8 MiB). Load
+    # stays far below the limit; a tool that answered 8 MiB on every connection at once could reach
+    # it, and the broker is then killed, which fails closed (each outcome is unknown and stays
+    # counted) instead of taking the VM's memory from the PEP.
+    pids_limit: 512
+    mem_limit: 1g
     networks: [tools_a, tools_b]                 # one network per tool server (RV4 #7)
     depends_on:
       tool-a: { condition: service_healthy }
@@ -127,6 +140,8 @@ services:
     build: { context: ., target: operator }
     image: pep-gate1/operator:dev
     user: "20004:20004"
+    pids_limit: 64             # one control request per run
+    mem_limit: 256m
     depends_on:
       pep: { condition: service_healthy }
     volumes:

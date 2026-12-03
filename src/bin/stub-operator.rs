@@ -13,25 +13,23 @@ use std::time::{Duration, Instant};
 
 use pep_sidecar::http;
 use pep_sidecar::jcs;
+use pep_sidecar::stderr::Stderr;
 
 /// The deadline for the PEP's answer: an approval waits for the actor.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "stub-operator: {message}"));
-}
+const LOG: Stderr = Stderr::named("stub-operator");
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [socket, request] = args.as_slice() else {
-        log("usage: stub-operator SOCKET REQUEST-JSON|-");
+        LOG.line("usage: stub-operator SOCKET REQUEST-JSON|-");
         return ExitCode::from(2);
     };
     let mut from_stdin = Vec::new();
     let request = if request == "-" {
         if let Err(error) = io::stdin().lock().read_to_end(&mut from_stdin) {
-            log(&format!("stdin: {error}"));
+            LOG.line(&format!("stdin: {error}"));
             return ExitCode::from(2);
         }
         from_stdin.as_slice()
@@ -53,7 +51,7 @@ fn main() -> ExitCode {
             }
         }
         Err(error) => {
-            log(&error);
+            LOG.line(&error);
             ExitCode::from(2)
         }
     }

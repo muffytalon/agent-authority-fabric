@@ -75,11 +75,11 @@ SWITCHES = {
          f"        return if {off('witness_needed')} {{ Ok(None) }} else {{ Err(missing) }};\n"
          f"    }};\n"),
         ("src/engine.rs",
-         "    let witness = witness.ok_or_else(|| deny(GuardId::Prov, PolicyError::ProvenanceMissing))?;\n",
+         "    let witness = witness.ok_or_else(|| fail(PolicyError::AmountNotBound))?;\n",
          f"    if witness.is_none() && {off('witness_needed')} {{\n"
          f"        return Ok(Some(amount));\n"
          f"    }}\n"
-         f"    let witness = witness.ok_or_else(|| deny(GuardId::Prov, PolicyError::ProvenanceMissing))?;\n"),
+         f"    let witness = witness.ok_or_else(|| fail(PolicyError::AmountNotBound))?;\n"),
         ("src/engine.rs",
          "        _ => Err(deny(GuardId::Prov, PolicyError::ProvenanceMissing)),\n    }\n}\n\n/// Whether the recorded results",
          f"        (Some(amount), Some((entity, new_entity_uses)), None) if {off('witness_needed')} => {{\n"

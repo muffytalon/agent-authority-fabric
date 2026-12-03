@@ -26,15 +26,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use pep_sidecar::config;
 use pep_sidecar::lockfile::{self, MAX_ENVELOPE_BYTES};
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::tokens::{Es256Signer, os_entropy};
 
 /// The largest file `pepctl` reads.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "pepctl: {message}"));
-}
+const LOG: Stderr = Stderr::named("pepctl");
 
 fn print(line: &str) -> Result<(), String> {
     let stdout = io::stdout();
@@ -53,7 +51,7 @@ fn main() -> ExitCode {
         }
         ["lock", "verify", config] => verify(Path::new(config)),
         _ => {
-            log(
+            LOG.line(
                 "usage: pepctl keygen KEY | pepctl pubkey KEY | pepctl lock sign KEY IN OUT | pepctl lock verify CONFIG",
             );
             return ExitCode::from(2);
@@ -62,7 +60,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log(&error);
+            LOG.line(&error);
             ExitCode::FAILURE
         }
     }

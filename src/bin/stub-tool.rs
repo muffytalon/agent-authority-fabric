@@ -1,6 +1,5 @@
 //! `stub-tool CONFIG`: one stub tool server ([`pep_sidecar::stubs::tool`]).
 
-use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
@@ -8,10 +7,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use pep_sidecar::decision_log::unix_ms;
 use pep_sidecar::peercred::bind_safe_listener;
 use pep_sidecar::serve::accept_loop;
+use pep_sidecar::stderr::Stderr;
+use pep_sidecar::stubs::answer_with;
 use pep_sidecar::stubs::tool::{self, TOOL_ENDPOINT, ToolServer};
-use pep_sidecar::stubs::{answer_with, now_ms};
 use pep_sidecar::upstream::Endpoint;
 
 /// The deadline for one request.
@@ -19,10 +20,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once.
 const CONNECTIONS: usize = 64;
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "{message}"));
-}
+const LOG: Stderr = Stderr::BARE;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -30,7 +28,7 @@ fn main() -> ExitCode {
         [path] => (false, path),
         [flag, path] if flag == "--check" => (true, path),
         _ => {
-            log("usage: stub-tool [--check] CONFIG");
+            LOG.line("usage: stub-tool [--check] CONFIG");
             return ExitCode::from(2);
         }
     };
@@ -45,7 +43,7 @@ fn main() -> ExitCode {
     match run(Path::new(path)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log(&format!("stub-tool: {error}"));
+            LOG.line(&format!("stub-tool: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -61,22 +59,22 @@ fn run(path: &Path) -> Result<(), String> {
     match endpoint {
         Endpoint::Unix(socket) => {
             let bound = bind_safe_listener(&socket).map_err(|error| error.to_string())?;
-            log(&format!("stub-tool {server_id}: serving"));
+            LOG.line(&format!("stub-tool {server_id}: serving"));
             accept_loop(bound.listener(), CONNECTIONS, move |mut stream| {
                 answer_with(&mut stream, &accept, READ_TIMEOUT, |request| {
-                    server.handle(request, now_ms())
+                    server.handle(request, unix_ms())
                 });
             });
         }
         Endpoint::Tcp(address) => {
             let listener = TcpListener::bind(&address).map_err(|error| error.to_string())?;
-            log(&format!("stub-tool {server_id}: serving"));
+            LOG.line(&format!("stub-tool {server_id}: serving"));
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let server = Arc::clone(&server);
                 drop(thread::Builder::new().spawn(move || {
                     answer_with(&mut stream, &accept, READ_TIMEOUT, |request| {
-                        server.handle(request, now_ms())
+                        server.handle(request, unix_ms())
                     });
                 }));
             }

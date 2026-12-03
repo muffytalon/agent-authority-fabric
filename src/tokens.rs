@@ -250,7 +250,8 @@ pub fn os_entropy() -> Result<File, TokenError> {
     Ok(File::open("/dev/urandom")?)
 }
 
-/// The current Unix time in whole seconds.
+/// The current Unix time in whole seconds: the clock decisions read, so a clock before the epoch
+/// is an error the caller must fail closed on. Records read [`crate::decision_log::unix_ms`].
 ///
 /// # Errors
 ///

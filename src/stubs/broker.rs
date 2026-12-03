@@ -42,6 +42,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::config::{Fields, LoadError, Problem, is_plain_name, lockfile_section, warm_threads};
+use crate::decision_log::unix_ms;
 use crate::engine::{ArgRole, EffectClass, EntityKind, ToolPolicy, entity_key, idempotency_key};
 use crate::forward::{CALL_PROOF_META_KEY, OUTCOME_META_KEY, PROTOCOL_VERSION};
 use crate::http::{Request, Status, response};
@@ -55,7 +56,7 @@ use crate::tokens::{
 };
 use crate::upstream::{Endpoint, LegTimer, Post, post, residence_us};
 
-use super::{answer_finally, now_ms};
+use super::answer_finally;
 
 /// The prefix of every reserved `_meta` member.
 const RESERVED: &str = "dev.pep-sidecar/";
@@ -319,7 +320,7 @@ pub fn serve(
                 |request| {
                     observe(request);
                     let now = unix_now().unwrap_or(0);
-                    let (reply, closing) = broker.handle(request, now, now_ms());
+                    let (reply, closing) = broker.handle(request, now, unix_ms());
                     (reply, None, closing)
                 },
                 |closing| {

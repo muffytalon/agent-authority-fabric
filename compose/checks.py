@@ -892,7 +892,7 @@ def live_checks(only):
     dc(*kit.PROFILES, "down", "-v", "--remove-orphans")
     dc(*kit.PROFILES, "build")
     dc("up", "-d", "--wait", "--wait-timeout", "120")
-    time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+    check.past_boot_second()
     for entry in LIVE:
         name = f"{entry['category']} {entry['title']}"
         if not only or only in name:

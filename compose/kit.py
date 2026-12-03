@@ -1543,7 +1543,7 @@ def g3_proofs():
     fresh = capture_proofs(PER_CLASS)
     run(["docker", "kill", check.container("broker")])
     dc("up", "-d", "--wait", "--wait-timeout", "120", "--no-deps", "broker")
-    time.sleep(1.1)
+    check.past_boot_second()
     replay_class("after a broker restart, issued before it booted", enough(fresh))
 
     # A proof issued in the broker's boot second: refused on first use, then replayed.
@@ -1553,11 +1553,11 @@ def g3_proofs():
     elif not landed:
         expect(f"G3: a proof landed in the broker's boot second, in {BOOT_RESTARTS} restarts", False)
     else:
-        time.sleep(1.1)
+        check.past_boot_second()
         replay_class("issued in the broker's boot second", enough(landed), "call proof refused")
 
 
-BOOT_RESTARTS = 8   # a landing gives 1 to 7 proofs, and the class needs MIN_DISTINCT; each costs about 10 s
+BOOT_RESTARTS = 8   # a landing gives 1 to 7 proofs, and the class needs MIN_DISTINCT; each restart is slow
 
 
 def next_poll(server_id, timeout_s=15):
@@ -1631,7 +1631,7 @@ def boot_second_proofs():
             # `docker start` brings it back in well under a second; `up` takes seconds more.
             run(["docker", "start", broker])
             dc("up", "-d", "--wait", "--wait-timeout", "120", "--no-deps", "broker")
-            time.sleep(1.1)   # still sending, past the boot second
+            check.past_boot_second()   # still sending
         finally:
             stop.set()
             sender.join()
@@ -1729,7 +1729,7 @@ def main():
     dc(*PROFILES, "down", "-v", "--remove-orphans")
     try:
         dc("up", "-d", "--wait", "--wait-timeout", "120")
-        time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+        check.past_boot_second()
         if not controls():
             print("KIT STOPPED: a control failed, so no verdict below would mean anything")
             return 1

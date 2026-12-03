@@ -1,15 +1,12 @@
 //! `stub-broker CONFIG`: the stub broker ([`pep_sidecar::stubs::broker`]).
 
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::stubs::broker;
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "{message}"));
-}
+const LOG: Stderr = Stderr::BARE;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -17,7 +14,7 @@ fn main() -> ExitCode {
         [path] => (false, path),
         [flag, path] if flag == "--check" => (true, path),
         _ => {
-            log("usage: stub-broker [--check] CONFIG");
+            LOG.line("usage: stub-broker [--check] CONFIG");
             return ExitCode::from(2);
         }
     };
@@ -29,11 +26,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    let ready = || log("stub-broker: serving");
+    let ready = || LOG.line("stub-broker: serving");
     match broker::serve(Path::new(path), |_| {}, ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log(&format!("stub-broker: {error}"));
+            LOG.line(&format!("stub-broker: {error}"));
             ExitCode::FAILURE
         }
     }

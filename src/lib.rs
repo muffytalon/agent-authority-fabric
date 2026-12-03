@@ -35,6 +35,7 @@ pub mod registry;
 pub mod schema;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod serve;
+pub mod stderr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod stubs;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -11,14 +11,12 @@ use std::time::{Duration, Instant};
 
 use pep_sidecar::http;
 use pep_sidecar::jcs::{self, JcsValue, ParseOptions};
+use pep_sidecar::stderr::Stderr;
 
 /// The deadline for the PEP's answer: a step-up can wait up to 55 seconds (P1).
 const TIMEOUT: Duration = Duration::from_mins(1);
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "stub-agent: {message}"));
-}
+const LOG: Stderr = Stderr::named("stub-agent");
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,7 +25,7 @@ fn main() -> ExitCode {
         [socket, method, params] => (socket, method, None, params.as_str()),
         [socket, method, name, params] => (socket, method, Some(name.as_str()), params.as_str()),
         _ => {
-            log("usage: stub-agent SOCKET METHOD [NAME] [PARAMS-JSON]");
+            LOG.line("usage: stub-agent SOCKET METHOD [NAME] [PARAMS-JSON]");
             return ExitCode::from(2);
         }
     };
@@ -49,7 +47,7 @@ fn main() -> ExitCode {
             }
         }
         Err(error) => {
-            log(&error);
+            LOG.line(&error);
             ExitCode::from(2)
         }
     }

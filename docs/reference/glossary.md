@@ -40,7 +40,7 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 | F-03 to F-16 | Security invariants | CLAUDE.md §4; [invariants.md](invariants.md) |
 | G1 to G6 | Gate 1 criteria: containment attacks, rug pulls, replays, latency, supply chain, decisions | WEEK2_PLAN §0; [gate1.md](gate1.md) |
 | T | The drift detection window, 10 s | SPEC §4, L1 |
-| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2108-2168` |
+| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2106-2166` |
 
 ## Attack groups (WEEK2_PLAN §3)
 | Group | Is about |
@@ -64,6 +64,6 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 | Point of forwarding | A payment's `forwarded` record being written (P1). Before it, a disconnect releases the payment; after it, only `settle` ends it |
 | Witness | The lookup result or trusted input whose `Trusted` leaf funds a payment's amount (F-14) |
 | Ratchet | `context_conf`: the highest confidentiality the episode's context has seen; it never falls (F-09) |
-| Boot second | The broker's start second. Proofs with `iat` at or before it are refused (`src/tokens.rs:1325`) |
+| Boot second | The broker's start second. Proofs with `iat` at or before it are refused (`src/tokens.rs:1326`) |
 | The hold | Episodes refused with `needs_resume` until the operator sends `resume` (R1 (c)) |
 | Noise log | `decisions.jsonl.protocol`: records with no episode, and denials past an episode's quota |

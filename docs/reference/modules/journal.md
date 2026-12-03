@@ -8,7 +8,7 @@ What must survive a restart: payment records, taint, the ratchet, quarantines, a
 | `commit` | `:1099` | Returns after the fsync | Ratchet rises, `boot`, `resumed`, `quarantine` |
 | `write_ahead` | `:1112` | Returns after the write; the syncer fsyncs right behind. Fsyncs first when there is no boot id | `forwarded`, `taint` (`JournaledLabels::record_all`, `:1362`) |
 | `enqueue` | — | Returns once the record is queued | `reserve`, `outcome` (losing one fails closed) |
-| `close` | — | Fsyncs the record, which becomes the run's last | `stopped` (the signal thread, `src/main.rs:430`) |
+| `close` | — | Fsyncs the record, which becomes the run's last | `stopped` (the signal thread, `src/main.rs:427`) |
 
 The writer thread (`run_writer`, `:1259`) keeps records in order. `spawn_syncer` (`:1222`) fsyncs behind it. A failed fsync makes the journal refuse every later append, and leaves a marker (`mark_unsynced`, `:944`; `make_marker`, `:954`; `unsynced_marker`, `:936`).
 

@@ -11,9 +11,10 @@ block cannot stand for the whole record (review R-04). An official block writes
 `reports/Gate1 latency report.md`. One run can mislead on a shared machine, so it makes
 PEP_LOAD_RUNS runs (5), each from empty volumes, and the report shows every one. Each run:
 
-- 10,500 calls after 500 warm-up calls, over 44 episodes, each with one live intent, at 4 calls a
-  second an episode. A repeating mix of a read, its payment, a store write, a read and a list, so
-  the journal's fsyncs are on the measured path. No step-up: a human's wait is not latency.
+- 10,000 measured calls after 500 warm-up calls, over 44 episodes, each with one live intent, at
+  4 calls a second an episode. A repeating mix of a read, its payment, a store write, a read and a
+  list, so the journal's writes, and the syncer's fsyncs behind them, are in the measured load. No
+  step-up: a human's wait is not latency.
 - G4 gates on the agent-side latency less the tool server's own time, because that latency
   starts when the plan said the call should go, so queueing counts. O1's residence figures, the
   PEP's and the broker's, are reported beside it.
@@ -271,6 +272,8 @@ def switches():
         found.append("PEP_LOAD_DISK_PROBE=0")
     if GAP_MS != 250:
         found.append(f"PEP_LOAD_GAP_MS={GAP_MS}")
+    if os.environ.get("PEP_LOAD_CPUS", "2") != "2":   # compose/load.yaml's cap on the PEP
+        found.append(f"PEP_LOAD_CPUS={os.environ['PEP_LOAD_CPUS']}")
     return found
 
 
@@ -469,10 +472,11 @@ The median run's probes, across the whole main run.
 
 ## The run
 - **Build:** release profile, in Compose, on the images `compose.yaml` builds. Only the fixtures and the limits differ (`compose/load.yaml`).
-- **Machine:** {model}, {os.cpu_count()} logical CPUs, Linux {platform.release()}, Docker {docker}. The PEP's container is limited to 2 CPUs.
+- **Machine:** {model}, {os.cpu_count()} logical CPUs, Linux {platform.release()}, Docker {docker}.
+- **Conditions of the result (review R-18):** R1 (c), so no fsync waits before a forward (WEEK2_PLAN, Risks); the PEP's container is limited to 2 CPUs; every thread pool keeps up to 64 threads warm from boot (`Pool::WARM_MAX`); the stub tool servers keep their state on tmpfs (`compose/load.yaml`), so their per-payment fsync and log append are not counted; the PEP's decision log is on a disk-backed volume (R-08). A diagnostic block's switches may change any of these.
 - **Load:** open loop, {EPISODES} episodes, one live per intent, each sending a call every {GAP_MS} ms, with their phases spread evenly: about {EPISODES * 1000 // GAP_MS} calls a second in all, at most {CONCURRENCY_CAP} in flight. {WARM_UP} warm-up calls are left out.
 - **Mix:** a repeating cycle of a read, the payment it funds, a store write, a read and `tools/list`: 40% reads, 20% payments, 20% writes, 20% lists.
-- **On the measured path:** the journal's fsyncs, for each payment's `forwarded` record and each write's taint record (R1), and the ES256 sign at the PEP and verify at the broker.
+- **On the measured path:** the decision log's `allow` record and the journal's write of each payment's `forwarded` record and each write's taint record, all before the forward; the journal's syncer fsyncs those right behind it (R1 (c)). And the ES256 sign at the PEP and verify at the broker.
 - **Left out:** step-up calls, which wait for a human.
 """
     # A diagnostic block's report goes beside its raw data, never over the committed report.
@@ -494,7 +498,7 @@ def one_run():
     generator = None
     try:
         dc("up", "-d", "--wait", "--wait-timeout", "120")
-        time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+        check.past_boot_second()
         generator = kit.Agent(mounts=("-v", f"{disk_volume()}:{DISK}"))
         tokens = []
         for episode in range(EPISODES + 4):

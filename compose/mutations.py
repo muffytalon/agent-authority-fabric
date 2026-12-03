@@ -555,7 +555,7 @@ def main():
     dc(*kit.PROFILES, "down", "-v", "--remove-orphans")
     try:
         dc("up", "-d", "--wait", "--wait-timeout", "120")
-        time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+        check.past_boot_second()
         for entry in CASES:
             if only and not any(text in entry["name"] for text in only):
                 continue

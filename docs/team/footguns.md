@@ -58,3 +58,13 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What happens.** The PostToolUse and Stop hooks `cd "$CLAUDE_PROJECT_DIR"`, the main clone. An edit in another worktree triggers a `cargo check` of the main clone, which says nothing about the edit, and the Stop hook looks only at the main clone's diff. The WSL VM has about 3.5 GB of memory, and the sabotage run builds its own images with cargo inside Docker.
 - **How it showed.** Two sessions on R-05/R-11 and R-07 to R-15 at once, 2026-11-30: one ran G3 and the full sabotage run while the other edited in `../agent-authority-fabric-r07`.
 - **What to do.** In a second worktree, run `cargo check` and `scripts/loop.sh` there yourself. Agree with the other session before any cargo run while a gate or sabotage run is live, and wait for its word.
+
+## FG-14: bare line pins rot unseen
+- **What happens.** `docs/reference` pins code lines as `src/x.rs:N` and, under a heading or in a table row that names one file, as a bare `:N`. A script that remaps only the first form across a change leaves every bare pin where it was.
+- **How it showed.** The R-07 to R-15 commit remapped 29 `path:N` pins and none of the bare ones; on `5a8c12b` about 60 pins no longer named their line, some stale since the reference was written (R-23).
+- **What to do.** After moving code, remap both forms from the old tree, then check each pin against the symbol its row names: a pin is right when its line holds that symbol. Ranges and pins without a symbol need a person.
+
+## FG-15: one target dir, many checkouts
+- **What happens.** CLAUDE.md §2 puts every build in `$HOME/.cargo-target/pep-sidecar`. Cargo hashes a path package relative to its root, so the main clone, a worktree and a probe tree build the same artifact names, and it judges them fresh by comparing source mtimes with the last build. A tree whose files are older than another checkout's last build gets that checkout's binaries, and its clippy results from cache.
+- **How it showed.** 2026-12-03: the probe tree (`5a8c12b` and a new test) built at 06:19; the loop in `../agent-authority-fabric-r07` at 06:26, on files last edited 2026-12-01, ran the probe's test binary, so a test of a fix failed with the old code (R-24).
+- **What to do.** `scripts/loop.sh` touches every Rust source of the tree it tests before its first step. Before cargo by hand in a second checkout, run `find src tests -name '*.rs' -exec touch {} +`.

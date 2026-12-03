@@ -16,12 +16,6 @@ use std::time::{Duration, Instant};
 
 use crate::http::{self, Deadlines, Request, TimedRead};
 
-/// Unix milliseconds, for logs.
-#[must_use]
-pub fn now_ms() -> u64 {
-    crate::decision_log::unix_ms()
-}
-
 /// A connected stream a stub serves.
 pub trait Connection: TimedRead + Write {
     /// Closes both directions.

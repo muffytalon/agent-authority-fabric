@@ -46,12 +46,9 @@ A lost claim is reported as `G_budget`'s denial, and it ratchets.
 `labels`, `servers` (`ServerStates`, `:1376`), `unresolved` (`UnresolvedEntities`, `:1447`) and `claims` (`EntityClaims`, `:1489`).
 
 ## Open findings here
-- R-09: `ToolPolicy::schema` is an `Option` (`:868`).
-- Round 5:
-  - an empty `impl InMemoryLabelStore {}` (`:726`);
-  - `g_amount` returns a `G_prov` denial (`:3077`).
+None. R-09 (an optional schema) and Round 5's two, the empty `impl` and `g_amount`'s `G_prov` denial (R-21), are fixed.
 
 ## Before you change it
 - Guards stay pure. Only `apply`, `commit_record`, `settle` and its helpers mutate.
 - Every new denial path must ratchet. Either return it from `check`, or set `context_conf` before returning.
-- A new reservation state needs a row in `blocks_payment` (`:3178`) and in `ledger()`, and a replay rule in `src/journal.rs`.
+- A new reservation state needs a row in `blocks_payment` (`:3187`) and in `ledger()`, and a replay rule in `src/journal.rs`.

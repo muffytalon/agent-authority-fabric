@@ -320,7 +320,8 @@ fn clamp(text: &str) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
-/// Unix milliseconds, for records; 0 if the clock is before 1970.
+/// Unix milliseconds, for records and logs only; 0 if the clock is before 1970. Decisions read
+/// [`crate::tokens::unix_now`], which fails instead.
 #[must_use]
 pub fn unix_ms() -> u64 {
     std::time::SystemTime::now()

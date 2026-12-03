@@ -12,11 +12,11 @@
 | Property | Means | Enforced by |
 |---|---|---|
 | No bypass | Every execution at a tool joins an `allow` | Only the broker reaches tools, and only with a valid proof; the oracle checks the join |
-| Money stays inside the intent | Amounts are bound to trusted witnesses, within the per-call, cumulative, call-count and decline limits, for allowed entities | `g_amount`, `g_label`, `g_budget`, `g_entity` (`src/engine.rs:3025-3296`, `:3310-3344`) |
-| Unknown means spent | An ambiguous outcome stays counted, PEP-wide | `settle(Unknown)` (`src/engine.rs:2452`); the unresolved set |
+| Money stays inside the intent | Amounts are bound to trusted witnesses, within the per-call, cumulative, call-count and decline limits, for allowed entities | `g_amount`, `g_label`, `g_budget`, `g_entity` (`src/engine.rs:3023-3295`, `:3319-3353`) |
+| Unknown means spent | An ambiguous outcome stays counted, PEP-wide | `settle(Unknown)` (`src/engine.rs:2450`); the unresolved set |
 | Taint is not laundered | Agent writes carry their label to every later read of that location, and to verbatim copies | F-08: location and content indexes; F-09: the ratchet |
-| The host's powers stay with the host | Approvals, trusted inputs, end and resume need the operator's socket | `HostAuthority` (`src/engine.rs:1323`); the peer check |
-| Replays fail | Proofs are single-use and short-lived, and tokens are bound to their exact bytes | `ReplayCache` (`src/tokens.rs:1276`); `Registry::admit` |
+| The host's powers stay with the host | Approvals, trusted inputs, end and resume need the operator's socket | `HostAuthority` (`src/engine.rs:1321`); the peer check |
+| Replays fail | Proofs are single-use and short-lived, and tokens are bound to their exact bytes | `ReplayCache` (`src/tokens.rs:1277`); `Registry::admit` |
 
 ## Known limits (accepted or open)
 | Limit | Status |
@@ -26,4 +26,4 @@
 | A reply with no explicit status blocks its invoice for good | Accepted for Week 2; Week 3's `reconcile` (WEEK2_PLAN §5) |
 | A crash under R1 (c) can lose records | The hold: a kernel change without a clean stop, a failed fsync, or a journal hole holds every start until `resume`. A hole's file is kept as `.hole-N` (R-01, fixed) |
 | One uid for the agent and the operator turns F-13's peer check off | Refused unless the config sets `test_shared_uids` (R-03, fixed) |
-| One flooding agent can get honest connections evicted | **Open: R-07** |
+| One flooding agent can get honest connections evicted | Fixed (R-07): a full pool ends only a silent connection |

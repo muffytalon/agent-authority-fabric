@@ -22,6 +22,8 @@ cargo test --release --test rv5_attacks -- --ignored --nocapture --test-threads=
 - `scripts/loop.sh --tree $(git write-tree)`: only what is staged, exported on its own. Use it when committing a subset.
 - `scripts/loop.sh --tree HEAD`: a commit, before pushing it.
 
+Every checkout shares the target dir, and cargo tells checkouts apart only by mtime, so the loop first touches every Rust source of the tree it tests; cargo run by hand in a second checkout needs the same touch (R-24, FG-15).
+
 Every commit and push is gated. `.githooks/pre-commit` refuses a commit whose staged tree has no stamp, and `.githooks/pre-push` refuses a push whose tip tree has none; each runs the loop first if needed. The project's SessionStart hook sets `core.hooksPath` to `.githooks`. `.claude/hooks/loop_guard.py` refuses `--no-verify`, `commit -n` and any other `core.hooksPath`, and stops an unchecked commit or push before it starts, because the hook's loop would outlast a Bash call's timeout.
 
 ## When a step fails

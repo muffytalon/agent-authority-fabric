@@ -58,6 +58,13 @@ def dc(*args, **kwargs):
     return run(["docker", "compose", "-p", PROJECT, *files, *args], **kwargs)
 
 
+def past_boot_second():
+    """Waits out the broker's boot second, after anything that starts or restarts the broker: it
+    refuses a Call Proof issued in that second (R1, FG-3). Its twin is the replay cache's cutoff,
+    which `Broker::open` starts at its boot second (src/stubs/broker.rs)."""
+    time.sleep(1.1)
+
+
 def container(service):
     return dc("ps", "-q", service).stdout.strip()
 
@@ -288,6 +295,28 @@ def cgroup_limit(pid, name):
         return f.read().strip()
 
 
+def peak(pid, name):
+    try:
+        return cgroup_limit(pid, name)
+    except OSError:
+        return "unknown"
+
+
+def check_limits(service):
+    """A pids and a memory limit set for the service's container and in effect in its cgroup, with
+    the peaks so far (R-17). The values live in compose.yaml only."""
+    check_limits_of(service, inspect(container(service)))
+
+
+def check_limits_of(label, info):
+    host, pid = info["HostConfig"], info["State"]["Pid"]
+    pids, memory = cgroup_limit(pid, "pids.max"), cgroup_limit(pid, "memory.max")
+    expect(f"{label}: pids limit {pids} in effect, peak {peak(pid, 'pids.peak')}",
+           (host["PidsLimit"] or 0) > 0 and pids == str(host["PidsLimit"]), (host["PidsLimit"], pids))
+    expect(f"{label}: memory limit {memory} in effect, peak {peak(pid, 'memory.peak')}",
+           host["Memory"] > 0 and memory == str(host["Memory"]), (host["Memory"], memory))
+
+
 def check_pep_limits():
     """What config/pep's limits need of the PEP's container, recomputed so neither can drift (RV5)."""
     with open(os.path.join(ROOT, "config/pep/config.json")) as f:
@@ -390,6 +419,7 @@ def check_posture():
             expect(f"{service} (held): still running", inspect(name)["State"]["Running"])
             pid, info = posture(f"{service} (held)", name, service, profile)
             if service != "agent":
+                check_limits_of(f"{service} (held)", info)
                 continue
             host = info["HostConfig"]
             pids, memory = cgroup_limit(pid, "pids.max"), cgroup_limit(pid, "memory.max")
@@ -606,10 +636,12 @@ def main():
     try:
         dc("up", "-d", "--wait", "--wait-timeout", "120")
         print("ok   topology: every service healthy", flush=True)
-        time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+        past_boot_second()
         check_volumes()
         check_posture()
         token = check_flows()
+        for service in ["broker", "tool-a", "tool-b", "oracle"]:
+            check_limits(service)
         check_restart(token)
         check_join()
     finally:

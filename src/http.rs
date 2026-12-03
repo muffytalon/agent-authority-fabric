@@ -130,7 +130,7 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// Every field in order, names as sent.
+    /// Every field in arrival order, names lower-cased.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.fields
             .iter()

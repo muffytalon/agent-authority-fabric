@@ -10,7 +10,7 @@
 | `content_length` | `:590` | Exactly one `Content-Length`, digits only, at most the cap |
 | `read_response` | `:697` | The PEP reading the broker's reply, under the same rules |
 
-Nit: `Headers::iter` (`:134`) says "names as sent", but `parse_field` (`:634`) lower-cases them.
+Nit: `Headers::iter` (`:134`) says "names as sent", but `parse_field` (`:626`) lower-cases them.
 
 ## `src/mcp.rs`: U1 steps 2 to 13
 `check` (`:212`) runs the steps; the full table is in the module's docs at `:8-21`. The token rule (`AgentRequest::episode_token`, `:124`):
@@ -25,12 +25,12 @@ Wherever both are present, they must match (`:273-277`). The engine gets the age
 ## `src/serve.rs`: the sockets
 | Symbol | Line | Contract |
 |---|---|---|
-| `accept_agents` | `:292` | When the pool is full, evict a connection that already has its answer, else the oldest one that is not admitted, once it has had `EVICT_GRACE` (5 ms, `:163`). Admitted connections are never evicted |
-| `serve_agent_tracked` | `:407` | The peer check, then framing, then `mcp::check`, then `route` |
-| `route` | `:496` | `server/discover` and `subscriptions/listen` need no token. `tools/list` is answered from the pins, for serving servers only |
-| `call` | `:570` | Sends to the actor; times out after `call_timeout` (step-up wait + upstream timeout + 5 s) |
-| `watch` | `:611` | One byte or EOF before the answer counts as a disconnect |
-| `serve_control` | `:635` | The operator's peer check, then one control request |
-| `answer_control` | `:664` | The only place `ControlRequest`s become `HostAuthority` calls |
+| `accept_agents` | `:320` | When the pool is full, evict a connection that already has its answer, else the oldest one that is not admitted, once it has had `EVICT_GRACE` (5 ms, `:166`). Admitted connections are never evicted |
+| `serve_agent_tracked` | `:435` | The peer check, then framing, then `mcp::check`, then `route` |
+| `route` | `:529` | `server/discover` and `subscriptions/listen` need no token. `tools/list` is answered from the pins, for serving servers only |
+| `call` | `:603` | Sends to the actor; times out after `call_timeout` (step-up wait + upstream timeout + 5 s) |
+| `watch` | `:644` | One byte or EOF before the answer counts as a disconnect |
+| `serve_control` | `:668` | The operator's peer check, then one control request |
+| `answer_control` | `:697` | The only place `ControlRequest`s become `HostAuthority` calls |
 
-**Open: R-07** (5 ms grace under load). The eviction rationale is RV5 V7 (WEEK2_PLAN Appendix D).
+A full pool ends only a silent connection: nothing it sent waits unread (a `MSG_PEEK | MSG_DONTWAIT` peek) and no whole request has been read from it, so a connection waiting on the PEP is never ended for its age (R-07). The eviction rationale is RV5 V7 (WEEK2_PLAN Appendix D).

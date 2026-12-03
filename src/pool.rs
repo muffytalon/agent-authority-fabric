@@ -1,10 +1,9 @@
 //! Reused threads for work that used to start a thread per call (G4).
 //!
 //! Starting and ending a thread maps and unmaps its stack, and in the WSL2 VM that serializes on
-//! the process's memory map. Measured on 2026-11-24, one spawn and exit cost 0.2 to 0.4 ms of CPU
-//! alone and about 2 ms with 16 or more at once, and a process topped out near 2,000 a second.
-//! The PEP started four per forwarded call and the broker two, so a stall that raised concurrency
-//! doubled their CPU per call, and the load stopped draining: a metastable collapse. A [`Pool`]
+//! the process's memory map, so a thread costs more the more start at once. With threads started
+//! per call, a stall that raised concurrency raised the CPU spent on each call, and the load
+//! stopped draining: a metastable collapse (measured in `WEEK2_PLAN` §4, Step 11). A [`Pool`]
 //! keeps a finished thread parked for the next task instead.
 //!
 //! A task never waits for a thread: with none parked, the pool starts one. So every limit that

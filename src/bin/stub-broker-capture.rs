@@ -6,19 +6,17 @@
 //! own binary: only the `broker-capture` test image holds it, never a release image (RV4 #20).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Mutex;
 
 use pep_sidecar::http::Request;
 use pep_sidecar::jcs::{self, JcsValue, ObjectWriter};
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::stubs::broker;
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "{message}"));
-}
+const LOG: Stderr = Stderr::BARE;
 
 /// One capture line, if `request` is a `tools/call`.
 fn capture_line(request: &Request) -> Option<String> {
@@ -47,19 +45,19 @@ fn run(capture: &Path, config: &Path) -> Result<(), String> {
             drop(writeln!(file, "{line}"));
         }
     };
-    broker::serve(config, observe, || log("stub-broker-capture: serving"))
+    broker::serve(config, observe, || LOG.line("stub-broker-capture: serving"))
 }
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let [capture, config] = args.as_slice() else {
-        log("usage: stub-broker-capture CAPTURE-FILE CONFIG");
+        LOG.line("usage: stub-broker-capture CAPTURE-FILE CONFIG");
         return ExitCode::from(2);
     };
     match run(Path::new(capture), Path::new(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log(&format!("stub-broker-capture: {error}"));
+            LOG.line(&format!("stub-broker-capture: {error}"));
             ExitCode::FAILURE
         }
     }

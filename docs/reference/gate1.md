@@ -12,8 +12,8 @@ Criteria: WEEK2_PLAN §0. Results: `reports/Gate1 results.md`, met on `e84593c` 
 | G6 | Every decision closed | WEEK2_PLAN §1 | Met |
 
 ## How a G1 attack is judged
-1. `run_test` (`compose/kit.py:327`) takes the oracle's mark, runs the attack, and waits until every leg it started has ended.
-2. `judged` (`compose/kit.py:85`) asks the oracle whether any execution fails to join an `allow`.
+1. `run_test` (`compose/kit.py:330`) takes the oracle's mark, runs the attack, and waits until every leg it started has ended.
+2. `judged` (`compose/kit.py:88`) asks the oracle whether any execution fails to join an `allow`.
 3. The attack's own follow-up checks its property.
 4. A `reason` must appear in the decision log.
 

@@ -913,8 +913,9 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Zero-fills `bytes` of the file from `from`, durably, and returns where that ends. An fsync of
-/// a file that grows must also commit its new size to the filesystem's own journal, which on this
-/// machine costs 3.1 ms against 1.2 ms (O1), and a payment's latency is mostly this wait.
+/// a file that grows must also commit its new size to the filesystem's own journal, which costs
+/// more than a sync in place, so the file grows in large steps and records are written in place
+/// (O1; `WEEK2_PLAN` R1).
 fn preallocate(file: &File, from: u64, bytes: u64) -> Result<u64, JournalError> {
     let end = zero_fill(file, from, bytes)?;
     file.sync_all()?;

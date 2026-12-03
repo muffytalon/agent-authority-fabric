@@ -14,7 +14,7 @@ with the reason for each group, because listing a scenario would hide the checks
 pass. A listed check that starts passing fails the run, as does an unlisted one that fails, so the
 list cannot go stale. Exits 0 only if neither happens. Tokens never reach the output.
 """
-import collections, json, os, re, subprocess, sys, tempfile, time
+import collections, json, os, re, subprocess, sys, tempfile
 
 import check
 import kit
@@ -83,7 +83,7 @@ def main():
             # The probe image holds the operator; a pep-only build would leave it out.
             run(["docker", "build", "-q", "--target", "probe", "-t", kit.PROBE_IMAGE, "."], timeout=600)
             dc("up", "-d", "--wait", "--wait-timeout", "120")
-            time.sleep(1.1)   # the broker refuses proofs from its boot second (R1)
+            check.past_boot_second()
             reply = kit.operator({"call": "start_episode", "intent": "notes"})
             token = check.pointer(reply, "/result/episode_token")
             if not expect("conformance: an episode for the suite", bool(token), reply):

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use pep_sidecar::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 use pep_sidecar::pool::Pool;
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::stubs::raw_call;
 
 /// The calls' threads, reused rather than started per call: the stack under test shares the CPUs.
@@ -42,9 +43,8 @@ const DISK_FILE_BYTES: u64 = 1024 * 1024;
 type Sample = (u128, u128);
 
 /// The calls in flight, at most `cap`. The dispatcher takes a slot before it starts a call and
-/// sleeps while none is free. Calls used to poll for one every 200 µs, each on its own thread:
-/// once a stall filled the cap, hundreds of polling threads took the CPUs the PEP needed to
-/// catch up, and the stall became a collapse with p99s of seconds.
+/// sleeps while none is free, never polls: once a stall fills the cap, polling threads would take
+/// the CPUs the PEP needs to catch up, and turn the stall into a collapse.
 struct Slots {
     held: Mutex<usize>,
     freed: Condvar,
@@ -155,10 +155,7 @@ fn measurement(value: u128) -> JcsValue {
     u64::try_from(value).map_or(JcsValue::Null, JcsValue::measurement)
 }
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "stub-load: {message}"));
-}
+const LOG: Stderr = Stderr::named("stub-load");
 
 struct Planned {
     at: Duration,
@@ -200,7 +197,7 @@ fn run(socket: &str, cap: usize, planned: Vec<Planned>, directory: Option<String
         // Past the cap, the plan's later calls queue behind this one, and every wait counts:
         // latency runs from `call.at`.
         if !slots.acquire() {
-            log("the slot count is poisoned");
+            LOG.line("the slot count is poisoned");
             break;
         }
         let socket = Arc::clone(&socket);
@@ -214,7 +211,7 @@ fn run(socket: &str, cap: usize, planned: Vec<Planned>, directory: Option<String
         });
         if spawned.is_err() {
             slots.release();
-            log("a thread would not start");
+            LOG.line("a thread would not start");
         }
     }
     drop(done);
@@ -229,7 +226,7 @@ fn run(socket: &str, cap: usize, planned: Vec<Planned>, directory: Option<String
     let (syncs, appends) = match on_disk.join() {
         Ok(Ok(readings)) => readings,
         Ok(Err(error)) => {
-            log(&format!("the disk probe stopped: {error}"));
+            LOG.line(&format!("the disk probe stopped: {error}"));
             Default::default()
         }
         Err(_) => Default::default(),
@@ -259,21 +256,21 @@ fn main() -> ExitCode {
         [socket, cap] => (socket, cap, None),
         [socket, cap, directory] => (socket, cap, Some(directory.clone())),
         _ => {
-            log("usage: stub-load SOCKET CAP [DIRECTORY]");
+            LOG.line("usage: stub-load SOCKET CAP [DIRECTORY]");
             return ExitCode::from(2);
         }
     };
     let Ok(cap) = cap.parse() else {
-        log("CAP is a number");
+        LOG.line("CAP is a number");
         return ExitCode::from(2);
     };
     let mut text = String::new();
     if io::stdin().read_to_string(&mut text).is_err() {
-        log("stdin cannot be read");
+        LOG.line("stdin cannot be read");
         return ExitCode::from(2);
     }
     let Some(planned) = plan(&text) else {
-        log("a plan line cannot be read");
+        LOG.line("a plan line cannot be read");
         return ExitCode::from(2);
     };
     run(socket, cap, planned, directory);

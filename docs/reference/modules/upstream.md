@@ -20,10 +20,10 @@
 ## The stub broker (`src/stubs/broker.rs`)
 | Symbol | Line | Contract |
 |---|---|---|
-| `load`, `serve` | `:119`, `:286` | Its own config; warms its pools to `warm_threads` |
-| `Broker::handle`, `call` | `:407`, `:490` | Proof-less calls only for `tools/list` and `server/discover`. A `tools/call` needs a proof, checked at `:558` |
-| `expected_payment` | `:771` | A payment's amount and currency, read from the forwarded arguments |
-| `strip_params_meta` | `:797` | Drops the PEP's `_meta` before the tool sees the request |
-| `settle` | `:887` | The tool's `status` becomes the outcome. A duplicate outcome key makes it `unknown` |
-| `without_reserved` | `:832` | Strips reserved members from a read's result. **R-10**: its fallback returns the unstripped value |
-| `error_reply` | `:935` | Errors built by hand (R-15) |
+| `load`, `serve` | `:120`, `:287` | Its own config; warms its pools to `warm_threads` |
+| `Broker::handle`, `call` | `:408`, `:491` | Proof-less calls only for `tools/list` and `server/discover`. A `tools/call` needs a proof, checked at `:559` |
+| `expected_payment` | `:779` | A payment's amount and currency, read from the forwarded arguments |
+| `strip_params_meta` | `:806` | Drops the PEP's `_meta` before the tool sees the request |
+| `settle` | `:889` | The tool's `status` becomes the outcome. A duplicate outcome key makes it `unknown` |
+| `without_reserved` | `:834` | Strips reserved members from a read's result. If the object cannot be rebuilt, the broker sends nothing and refuses the call (R-10) |
+| `error_reply` | `:937` | Errors built by `jcs::ObjectWriter` (R-15) |

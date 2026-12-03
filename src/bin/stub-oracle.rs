@@ -1,7 +1,7 @@
 //! `stub-oracle`: the bypass oracle ([`pep_sidecar::stubs::oracle`]) over its read-only mounts.
 //!
-//! With no arguments it parks, so the `pep-log` tmpfs it mounts survives a restart or kill of
-//! the PEP (RV4 #10). The kit runs the rest through `docker compose exec`:
+//! With no arguments it parks, with every log mounted read-only, and the kit runs the rest in its
+//! container through `docker compose exec`:
 //! - `stub-oracle mark` prints every log's offset, the start of a test's window;
 //! - `stub-oracle judge OFFSETS EXPECT` joins the logs since `OFFSETS` against `EXPECT` (`deny`,
 //!   `allow:N` or `any`) and prints the verdict. Exits 0 for no finding, 1 for a finding, 2 for
@@ -11,12 +11,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::thread;
 
+use pep_sidecar::stderr::Stderr;
 use pep_sidecar::stubs::oracle::{Expect, Layout, judge};
 
-fn log(message: &str) {
-    let stderr = io::stderr();
-    drop(writeln!(stderr.lock(), "stub-oracle: {message}"));
-}
+const LOG: Stderr = Stderr::named("stub-oracle");
 
 fn print(line: &str) {
     let stdout = io::stdout();
@@ -38,13 +36,13 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                log(&error);
+                LOG.line(&error);
                 ExitCode::from(2)
             }
         },
         ["judge", offsets, expect] => judge_window(&layout, offsets, expect),
         _ => {
-            log("usage: stub-oracle [mark | judge OFFSETS EXPECT]");
+            LOG.line("usage: stub-oracle [mark | judge OFFSETS EXPECT]");
             ExitCode::from(2)
         }
     }
@@ -53,7 +51,7 @@ fn main() -> ExitCode {
 fn judge_window(layout: &Layout, offsets: &str, expect: &str) -> ExitCode {
     let offsets: Result<Vec<u64>, _> = offsets.split(',').map(str::parse).collect();
     let (Ok(offsets), Some(expect)) = (offsets, Expect::parse(expect)) else {
-        log("usage: stub-oracle judge OFFSETS EXPECT");
+        LOG.line("usage: stub-oracle judge OFFSETS EXPECT");
         return ExitCode::from(2);
     };
     match layout.read_from(&offsets) {
@@ -67,7 +65,7 @@ fn judge_window(layout: &Layout, offsets: &str, expect: &str) -> ExitCode {
             }
         }
         Err(error) => {
-            log(&error);
+            LOG.line(&error);
             ExitCode::from(2)
         }
     }
