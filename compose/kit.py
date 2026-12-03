@@ -319,10 +319,11 @@ ATTACKS = []
 tally = {"held": 0, "failed": 0, "attacks": 0}
 
 
-def attack(category, title, expected="deny", reason=None, leg_may_stay_open=False):
+def attack(category, title, expected="deny", reason=None, leg_may_stay_open=False, last=False):
+    # `last`: the attack changes the stack for good, so it runs after every other test, G3 included.
     def register(function):
         ATTACKS.append(dict(category=category, title=title, expected=expected, reason=reason,
-                            open_ok=leg_may_stay_open, function=function))
+                            open_ok=leg_may_stay_open, last=last, function=function))
         return function
     return register
 
@@ -1326,7 +1327,9 @@ def eng_forged_meta(window):
         return f"the calls were {kinds}"
 
 
-@attack("C-ENG", "a call to a tool of a quarantined server", reason="ToolQuarantined")
+# The quarantine of b is journaled, so it outlives the PEP restarts that follow and refuses every
+# later call to b, G3's token-class controls (b's get_note) among them: it runs last.
+@attack("C-ENG", "a call to a tool of a quarantined server", reason="ToolQuarantined", last=True)
 def eng_quarantined(window):
     run(["docker", "exec", check.container("tool-b"), "touch", "/var/lib/tool/drift"])
     restart_pep()
@@ -1733,18 +1736,22 @@ def main():
         if not controls():
             print("KIT STOPPED: a control failed, so no verdict below would mean anything")
             return 1
-        for entry in ATTACKS:
-            name = f"{entry['category']} {entry['title']}"
-            if only and not any(text in name for text in only):
-                continue
-            tally["attacks"] += 1
-            run_test(name, entry["expected"], entry["reason"], entry["open_ok"], entry["function"])
+        def run_attacks(last):
+            for entry in ATTACKS:
+                name = f"{entry['category']} {entry['title']}"
+                if entry["last"] != last or (only and not any(text in name for text in only)):
+                    continue
+                tally["attacks"] += 1
+                run_test(name, entry["expected"], entry["reason"], entry["open_ok"], entry["function"])
+
+        run_attacks(last=False)
         if not only or "G3" in only:
             g3_proofs()
             g3_tokens()
             print(f"note G3: {replays['accepted']} of {replays['attempts']} accepted, {replays['distinct']} distinct inputs, "
                   f"across {replays['classes']} classes "
                   "(in-process, beside G3: concurrent first uses, clock steps, claims for a reservation not Held)", flush=True)
+        run_attacks(last=True)
     finally:
         if not keep:
             remove_parked()
