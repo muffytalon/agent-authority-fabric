@@ -1683,6 +1683,12 @@ networks:
       - Run 2: the VM stopped (FG-1) after all 13 proof classes held.
       - Run 3: all 22 classes held, but its 1,178 is the sum A-05 found double-counts.
       - Run 4: all 22 held, 0 of 1,250 accepted, **1,155 distinct inputs** (20 counted once). G3 meets 1,000 in a G3-only run; the Gate 1 suite on one tree is next.
+  - **Audit A-04 and A-06 (2026-12-04): sabotage fails unless every attack is proven, and its evidence names a commit.** Only `compose/sabotage.py` changed; no Rust.
+    - A-04: `68af5bd` relaxed sabotage's exit from `proven == ALL_ATTACKS` to the baseline's size and no unmoved result, so an attack whose sabotage stopped catching it only left G1's count, whose floor of 50 would not notice. `write_report` now passes only if the baseline has 63 attacks, all held, and all 63 are proven. A probe that calls `write_report` with synthetic results fails 2 of 5 cases on `5c3c536` (an attack with no catching sabotage, and one unheld in the baseline, both passed) and passes 5 of 5 on `e3249a6` (`reports/gate1-logs/a04-a06/probe-a04.*`).
+    - A-06: the G1 and sabotage rows named `0e4ef5d` with an uncommitted `sabotage.py`, and the G1 row a kit run with no tree. Both ran again on the committed `e3249a6` (A-04 on `5c635de`), each through `gate1.run`, so its `.tree` reads `e3249a6` with no uncommitted change (`reports/gate1-logs/a04-a06/`):
+      - the full kit: exit 0, 63 of 63 G1 attacks ran, 87 tests held, 0 of 1,250 G3 attempts accepted, 1,157 distinct;
+      - sabotage: exit 0 in 4,410 s, fingerprint `33d9accffad2`, the baseline 63 of 63 held, 63 of 63 proven, 72 of 72 caught, no run resumed. Every result and its reason matches run 4 on `0e4ef5d`; only episode ids, the env's order and the reason regex's quoting (fixed with A-05) differ.
+    - Gate 1 is still decided by the official suite on one tree.
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**
