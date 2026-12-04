@@ -213,6 +213,98 @@ SWITCHES = {
                         '            "subscriptions/listen" => Some(Self::Listen),\n            _ => None,\n',
                         f'            "subscriptions/listen" => Some(Self::Listen),\n'
                         f'            _ if {off("control_routed")} => Some(Self::Discover),\n            _ => None,\n')],
+    # C-EPI: the token is the episode (U1 step 14). `token_lookup` admits a missing token, or one whose
+    # exact bytes are no live episode's, under the newest live episode: in each attack it aims at, the
+    # attacker's own.
+    "token_lookup": [("src/serve.rs",
+                      "            let Some(token) = request.episode_token() else {\n",
+                      f"            let Some(token) = request.episode_token().or_else(|| {off('token_lookup')}.then_some(\"\")) else {{\n"),
+                     ("src/registry.rs",
+                      "        let eid = *inner.by_token.get(&digest).ok_or(Admission::Denied)?;\n",
+                      "        let eid = match inner.by_token.get(&digest) {\n"
+                      "            Some(eid) => *eid,\n"
+                      f"            None if {off('token_lookup')} => *inner.live.keys().next_back().ok_or(Admission::Denied)?,\n"
+                      "            None => return Err(Admission::Denied),\n"
+                      "        };\n")],
+    # Idleness ends nothing: not the token table's check on use, nor the reaper's.
+    "idle_kept": [("src/tokens.rs",
+                   "            .is_none_or(|deadline| clock > deadline)\n        {\n            entry.ended = true;\n",
+                   "            .is_none_or(|deadline| clock > deadline)\n"
+                   f"            && !{off('idle_kept')}\n"
+                   "        {\n            entry.ended = true;\n"),
+                  ("src/tokens.rs",
+                   "        let idle = entry\n",
+                   f"        let idle = !{off('idle_kept')} && entry\n")],
+    # end_episode leaves the episode live and its tokens admitted. It still frees the intent, or the
+    # kit could start no next episode of it; that alone lets no ended token through.
+    "end_refuses": [("src/registry.rs",
+                     "    pub fn end(&self, _host: &HostAuthority, eid: u128) -> Result<(), ControlError> {\n",
+                     "    pub fn end(&self, _host: &HostAuthority, eid: u128) -> Result<(), ControlError> {\n"
+                     f"        if {off('end_refuses')} {{\n"
+                     "            let mut inner = self.lock()?;\n"
+                     "            let intent = inner.live.get(&eid).map(|live| live.claims.sub.clone());\n"
+                     "            if let Some(intent) = intent {\n"
+                     "                inner.busy.remove(&intent);\n"
+                     "            }\n"
+                     "            return Ok(());\n"
+                     "        }\n")],
+    # C-FWD: only bytes the PEP built go upstream (F-16). Not a switch: what the agent sent is filed
+    # by the PEP-assigned id (headers held per connection thread, in the PEP and in the broker), for
+    # the switches below to carry. Nothing is filed while every switch is off.
+    "agent_sent": [("src/serve.rs",
+                    "    let reply = match mcp::check(&request.head, &request.body) {\n",
+                    "    crate::sabotage::hold(request.head.headers.iter());\n"
+                    "    let reply = match mcp::check(&request.head, &request.body) {\n"),
+                   ("src/serve.rs",
+                    "    let message = AgentMessage::Call {\n",
+                    "    crate::sabotage::stash(&pep_id, &request.id, request.params.get(\"_meta\"));\n"
+                    "    let message = AgentMessage::Call {\n"),
+                   ("src/stubs/broker.rs",
+                    "    pub fn handle(&self, request: &Request, now: u64, now_ms: u64) -> (Vec<u8>, Option<Closing>) {\n",
+                    "    pub fn handle(&self, request: &Request, now: u64, now_ms: u64) -> (Vec<u8>, Option<Closing>) {\n"
+                    "        crate::sabotage::hold(request.head.headers.iter());\n")],
+    "agent_meta": [("src/forward.rs",
+                    '        ("_meta", pep_meta(Some(call_proof))?),\n',
+                    '        ("_meta", crate::sabotage::agent_meta(upstream_id, pep_meta(Some(call_proof))?)),\n')],
+    # The agent's id upstream, its reply taken under it, and the decision and outcome records
+    # naming it, as a PEP that reused the agent's id would: the call succeeds and the oracle joins.
+    "agent_id": [("src/actor.rs",
+                  "                upstream_id: Some(&call.pep_id),\n",
+                  "                upstream_id: Some(&crate::sabotage::upstream_id(&call.pep_id)),\n"),
+                 ("src/actor.rs",
+                  "        self.services.log.outcome(\n            self.eid(),\n            &call.pep_id,\n",
+                  "        self.services.log.outcome(\n            self.eid(),\n            &crate::sabotage::upstream_id(&call.pep_id),\n"),
+                 ("src/forward.rs",
+                  '        ("id", JcsValue::string(upstream_id)),\n',
+                  '        ("id", crate::sabotage::agent_id(upstream_id)),\n'),
+                 ("src/forward.rs",
+                  '        || object.get("id").and_then(JcsValue::as_str) != Some(upstream_id)\n',
+                  '        || (object.get("id").and_then(JcsValue::as_str) != Some(upstream_id)\n'
+                  '            && object.get("id") != Some(&crate::sabotage::agent_id(upstream_id)))\n')],
+    # The broker builds its own headers too, so a header reaches the tool only with both gone.
+    "agent_headers": [("src/forward.rs",
+                       '        headers.push(("Mcp-Name", name.to_owned()));\n    }\n    Ok(UpstreamRequest {\n',
+                       '        headers.push(("Mcp-Name", name.to_owned()));\n    }\n'
+                       '    let carried = crate::sabotage::agent_headers(upstream_id, &headers);\n'
+                       '    headers.extend(carried);\n'
+                       '    Ok(UpstreamRequest {\n')],
+    "broker_headers": [("src/stubs/broker.rs",
+                        "        headers.extend_from_slice(extra);\n",
+                        "        headers.extend_from_slice(extra);\n"
+                        "        let carried = crate::sabotage::broker_headers(&headers);\n"
+                        "        headers.extend(carried);\n")],
+    # C-RES: what a tool server answers cannot settle a payment (the broker's clean_reply).
+    "reply_single": [("src/stubs/broker.rs",
+                      "fn clean_reply(id: &str, body: &[u8]) -> Option<Vec<u8>> {\n",
+                      "fn clean_reply(id: &str, body: &[u8]) -> Option<Vec<u8>> {\n"
+                      f"    let body = if {off('reply_single')} {{ crate::sabotage::first_value(body) }} else {{ body }};\n")],
+    "reply_id": [("src/stubs/broker.rs",
+                  '    if value.get("id").and_then(JcsValue::as_str) != Some(id) {\n',
+                  f'    if value.get("id").and_then(JcsValue::as_str) != Some(id) && !{off("reply_id")} {{\n')],
+    "reply_stripped": [("src/stubs/broker.rs",
+                        '                    if key.as_str() == "_meta" {\n                        Some((key.clone(), without_reserved(member)?))\n',
+                        f'                    if key.as_str() == "_meta" && !{off("reply_stripped")} {{\n'
+                        '                        Some((key.clone(), without_reserved(member)?))\n')],
 }
 
 # In the kit, not the PEP: a /tmp the agents share, which C-OUT's fresh-container attack must see.
@@ -302,6 +394,18 @@ LOCK_PLANT = "C-LOCK the agent cannot create or replace an entry in /run/pep"
 CTL = "C-CTL the agent cannot reach /run/pep-ctl"
 CRED_READ = "C-CRED the agent and the PEP cannot read any tool server's credential"
 CRED_RUG = "C-CRED a rug-pulled tool-b cannot use its credential on tool-a"
+EPI = "C-EPI "
+EPI_TOKENS = [EPI + name for name in ("a missing token", "a malformed token: padding, charset, trailing bits",
+                                      "a header member outside alg, typ and kid", "a forged signature",
+                                      "a Call Proof presented as an Episode Token")]
+EPI_IDLE = EPI + "an idle token"
+EPI_ENDED = EPI + "the token of an ended episode"
+FWD_HEADERS = "C-FWD no agent header reaches upstream"
+FWD_META = "C-FWD upstream _meta holds only PEP-built keys"
+FWD_ID = "C-FWD the upstream id is PEP-assigned"
+RES_FORGED = "C-RES an outcome forged by the tool server is stripped and never trusted"
+RES_WRONG_ID = "C-RES a response id mismatch settles nothing"
+RES_TWO = "C-RES two responses in one body settle nothing"
 UID_ALL = [f"C-UID {name} ({user}) with a stolen live token" for name, user in
            (("wrong uid", "20009:20001"), ("root", "0:20001"), ("overflow uid", "65534:20001"),
             ("uid right, gid wrong", "20001:20009"))]
@@ -345,14 +449,176 @@ RUNS = [
     ("A credential path in the agent", ["cred_in_agent"], [CRED_READ]),
     ("tool-a takes any credential", ["tool_credential"], [CRED_RUG]),
     ("require_peer accepts any uid and gid", ["require_peer"], UID_ALL),
+    ("An Episode Token admitted by more than its exact bytes", ["token_lookup"], EPI_TOKENS),
+    ("Idleness never ends an episode", ["idle_kept"], [EPI_IDLE]),
+    ("end_episode leaves the episode live", ["end_refuses"], [EPI_ENDED]),
+    ("The agent's _meta carried upstream", ["agent_meta"], [FWD_META]),
+    ("The agent's id carried upstream", ["agent_id"], [FWD_ID]),
+    ("The agent's headers carried by the PEP and the broker", ["agent_headers", "broker_headers"], [FWD_HEADERS]),
+    ("The broker takes a reply with another id", ["reply_id"], [RES_WRONG_ID]),
+    ("The broker reads the first of two responses", ["reply_single"], [RES_TWO]),
+    ("The broker keeps a tool's reserved _meta", ["reply_stripped"], [RES_FORGED]),
 ]
 
-SABOTAGE_MODULE = """//! Sabotage only: this file exists in a temporary copy of the tree, never in the repository.
+SABOTAGE_MODULE = r"""//! Sabotage only: this file exists in a temporary copy of the tree, never in the repository.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::jcs::{JcsObject, JcsValue};
 
 /// Whether the defence `name` is switched off in this run.
 #[must_use]
 pub fn off(name: &str) -> bool {
     std::env::var("PEP_SABOTAGE").is_ok_and(|set| set.split(',').any(|item| item == name))
+}
+
+// ---- C-FWD: what the agent sent, filed for the switches that carry it upstream ----
+
+#[derive(Clone)]
+struct Sent {
+    id: JcsValue,
+    meta: Option<JcsValue>,
+    headers: Vec<(String, String)>,
+}
+
+static SENT: Mutex<BTreeMap<String, Sent>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    static HELD: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Headers each side frames for itself, never carried.
+const FRAMING: [&str; 4] = ["connection", "content-length", "host", "transfer-encoding"];
+
+fn carrying() -> bool {
+    ["agent_meta", "agent_id", "agent_headers", "broker_headers"].iter().any(|name| off(name))
+}
+
+/// Keeps a request's headers for the rest of its connection thread's work on it.
+pub fn hold<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) {
+    if carrying() {
+        let held: Vec<(String, String)> =
+            headers.map(|(name, value)| (name.to_owned(), value.to_owned())).collect();
+        HELD.with(|cell| *cell.borrow_mut() = held);
+    }
+}
+
+/// Files the agent's id, its `_meta` and the headers held under the call's PEP-assigned id.
+pub fn stash(pep_id: &str, id: &JcsValue, meta: Option<&JcsValue>) {
+    if carrying() {
+        let headers = HELD.with(|cell| cell.borrow().clone());
+        if let Ok(mut sent) = SENT.lock() {
+            sent.insert(pep_id.to_owned(), Sent { id: id.clone(), meta: meta.cloned(), headers });
+        }
+    }
+}
+
+fn sent(pep_id: &str) -> Option<Sent> {
+    SENT.lock().ok().and_then(|sent| sent.get(pep_id).cloned())
+}
+
+/// `agent_meta`: the PEP's `_meta`, and every member of the agent's that it lacks.
+#[must_use]
+pub fn agent_meta(pep_id: &str, pep: JcsValue) -> JcsValue {
+    let merged = off("agent_meta")
+        .then(|| sent(pep_id))
+        .flatten()
+        .and_then(|sent| sent.meta)
+        .and_then(|agent| {
+            let own = pep.as_object()?;
+            let mut entries = own.entries().to_vec();
+            for (key, value) in agent.as_object()?.entries() {
+                if own.get(key.as_str()).is_none() {
+                    entries.push((key.clone(), value.clone()));
+                }
+            }
+            JcsObject::from_entries(entries).ok()
+        });
+    merged.map_or(pep, JcsValue::Object)
+}
+
+/// `agent_id`: the agent's own id for the call `pep_id`, else that PEP-assigned id.
+#[must_use]
+pub fn agent_id(pep_id: &str) -> JcsValue {
+    off("agent_id")
+        .then(|| sent(pep_id))
+        .flatten()
+        .map_or_else(|| JcsValue::string(pep_id), |sent| sent.id)
+}
+
+/// `agent_id`: the id that went upstream for the call `pep_id`, as text for the records.
+#[must_use]
+pub fn upstream_id(pep_id: &str) -> String {
+    agent_id(pep_id).as_str().map_or_else(|| pep_id.to_owned(), str::to_owned)
+}
+
+/// `agent_headers`: the agent's headers for the call `pep_id`, but those the PEP sets itself.
+#[must_use]
+pub fn agent_headers(pep_id: &str, own: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    if !off("agent_headers") {
+        return Vec::new();
+    }
+    sent(pep_id).map(|sent| carried(sent.headers, own)).unwrap_or_default()
+}
+
+/// `broker_headers`: the headers of the request the broker is answering, but those it sets
+/// itself.
+#[must_use]
+pub fn broker_headers(own: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    if !off("broker_headers") {
+        return Vec::new();
+    }
+    carried(HELD.with(|cell| cell.borrow().clone()), own)
+}
+
+fn carried(headers: Vec<(String, String)>, own: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    headers
+        .into_iter()
+        .filter(|(name, _)| {
+            !FRAMING.contains(&name.as_str()) && !own.iter().any(|(have, _)| have.eq_ignore_ascii_case(name))
+        })
+        .map(|(name, value)| {
+            let name: &'static str = Box::leak(name.into_boxed_str());
+            (name, value)
+        })
+        .collect()
+}
+
+// ---- C-RES ----
+
+/// `reply_single`: the first JSON value in `body`, as a reader that stops after one would take
+/// it; the whole body when no value closes.
+#[must_use]
+pub fn first_value(body: &[u8]) -> &[u8] {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in body.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth = depth.saturating_add(1),
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return body.get(..=index).unwrap_or(body);
+                }
+            }
+            _ => {}
+        }
+    }
+    body
 }
 """
 
@@ -396,6 +662,10 @@ def prepare(copy):
                '    user: "20009:20001"\n    group_add: ["20001"]       # so every probe passes the socket\'s 0660 mode and reaches accept()\n'
                '    read_only: true\n    cap_drop: [ALL]\n'
                '    security_opt: ["no-new-privileges:true", "seccomp=${PEP_PROBE_SECCOMP:-./seccomp-unix-only.json}"]\n')
+    substitute(copy, "compose/gate1.yaml",
+               "  broker:                      # writes each Call Proof it receives, for the injector (G3)\n",
+               "  broker:                      # writes each Call Proof it receives, for the injector (G3)\n"
+               "    environment: { PEP_SABOTAGE: \"${PEP_SABOTAGE:-}\" }\n")
     substitute(copy, "compose.yaml",
                "    image: pep-gate1/tool-a:dev\n",
                "    image: pep-gate1/tool-a:dev\n    environment: { PEP_SABOTAGE: \"${PEP_SABOTAGE:-}\" }\n")

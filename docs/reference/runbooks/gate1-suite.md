@@ -18,4 +18,4 @@ PEP_SECRETS_DIR=~/.config/pep-gate1/secrets python3 compose/gate1.py [--runs N] 
 Record every official G4 block, failed ones included, in the same commit as the report. Until R-04's ledger exists, that means `compose/latency.py`'s `EARLIER_RUNS` string (FG-8).
 
 ## Sabotage
-`compose/sabotage.py` copies the tree, wraps each defence in a `PEP_SABOTAGE` switch, and runs the attacks that each switch should break. It takes about 45 minutes, and `--status` reports progress from another terminal. It covers C-ENG and C-OUT only (R-05).
+`compose/sabotage.py` copies the tree, wraps each defence in a `PEP_SABOTAGE` switch, and runs the attacks that each switch should break. It takes about 70 minutes, and `--status` reports progress from another terminal. It covers all 63 attacks: a baseline with every switch off, then 43 runs, each with the switches that should break its attacks. `--resume` keeps every finished run, a "did not run" one included, so after a VM pause that stalled Docker (FG-1), start afresh.
