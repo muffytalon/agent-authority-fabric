@@ -716,6 +716,12 @@ def verdict(held, detail):
     return "refused elsewhere" if all(part.startswith("not refused for") for part in parts) else "caught"
 
 
+def baseline_held(baseline):
+    """Whether the baseline ran ALL_ATTACKS attacks and held every one. `main` stops on a baseline
+    that did not, and `write_report` passes only one that did: one rule for both (P-9)."""
+    return len(baseline) == ALL_ATTACKS and all(result[0] for result in baseline.values())
+
+
 def write_report(baseline, findings, superseded):
     attacks = sorted(baseline)
     caught = {attack: [row for row in findings if row["attack"] == attack and row["verdict"] == "caught"]
@@ -763,7 +769,7 @@ def write_report(baseline, findings, superseded):
     print(f"wrote {REPORT}: {proven} of {len(attacks)} attacks caught, {len(unmoved)} results unmoved", flush=True)
     # Every attack must be proven, so an attack whose sabotage stops catching it fails the run rather
     # than quietly leaving G1's count (gate1.py), whose floor alone would not notice (audit A-04).
-    return len(baseline) == ALL_ATTACKS and held == ALL_ATTACKS and proven == ALL_ATTACKS and not unmoved
+    return baseline_held(baseline) and proven == ALL_ATTACKS and not unmoved
 
 
 # --- monitoring ---
@@ -946,7 +952,7 @@ def main():
                 save_state(state)
         held = sum(1 for result in baseline.values() if result[0])
         say(f"baseline: {held} of {len(baseline)} held, every switch off")
-        if len(baseline) != ALL_ATTACKS or held != ALL_ATTACKS:
+        if not baseline_held(baseline):
             print(sorted(name for name, result in baseline.items() if not result[0]))
             if state is not None:
                 state["baseline"] = None   # a resume runs it again
