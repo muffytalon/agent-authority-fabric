@@ -1666,6 +1666,23 @@ networks:
     - The full run of 2026-12-04, on `0e4ef5d` with R-05's `compose/sabotage.py` (fingerprint `7fd5cbcb3aa5`): the baseline held 63 of 63, 63 of 63 attacks were proven able to fail, and 72 of 72 results were caught, each new one for its intended reason, read detail by detail: C-EPI's seven calls were accepted and the oracle saw a tool reached under deny; upstream `_meta` held the agent's members, the upstream id was `agent-chosen`, and an agent header arrived upstream; for C-RES the agent got `payment executed`, or the journal ended `unknown`. It ran from 06:15 to 08:08 UTC: about 71 minutes of running time, and a VM pause of about 42 minutes during run 43 (the journal is silent from 07:25:49 to 08:07:48 but for 8 s; FG-1). Docker answered after the resume, and run 43 caught as above.
     - Every full run, failed ones included (P-2). On 2026-12-03 the first, resumed after a session end killed it, proved 61: the kit controls of `agent_id` (above) and `reply_id` (`get_note` denied) failed and stopped those two runs. `--run " id"` then caught both, and `reply_id`'s control passed; its earlier failure did not recur, and its cause is not known. The second full run lost runs 28 to 40 (21 results): Windows paused the VM at 13:34 UTC, and after the resume a container hung for 47 minutes, image builds could not reach the registry and every cleanup reached its 600 s timeout, until the VM shut down at 17:17 (FG-1). `--resume` keeps every finished run's rows, "did not run" ones included, so the third started afresh. Logs: `reports/gate1-logs/r05/` (local).
     - After it, `--resume` runs again any run with an attack that has no verdict ("did not run" or "timed out"), keeps each first attempt in the state, and the report lists them under "Run again on resume" (P-2); `--status` says how many runs a resume would run again. A probe that drives `main()` with Docker, the kit and the state replaced fails 7 of its 14 checks on the old file, every resume check, and passes all 14 on the new one; run 3's state through it keeps 27 runs and runs 16, runs 28 to 40 again among them (`reports/gate1-logs/r05/resume-fix/`, local).
+  - **G3 to 1,000 distinct inputs (2026-12-04): R-11's shortfall, and audit A-05.** Only `compose/kit.py` changed; no Rust.
+    - More real inputs, never variants of one (P-4):
+      - 80 proofs a proof class (was 46).
+      - 20 episodes for each quick token class (was 10). Idle, exp and PEP restart keep 10, since each of their episodes waits or restarts the PEP.
+      - 80 payment proofs (were 12, cycled), and 80 fresh Episode Tokens for "an Episode Token presented as a Call Proof" (were 10).
+    - Payments are captured 20 to an episode, each episode's calls in one `stub-injector` run. A `docker exec` a call took 86.7 s for 80, past a proof's 60 s lifetime, so the classes that must be refused as `call proof replayed` were refused as expired (run 1).
+      - Each such class is now replayed just after its own capture.
+      - "Verbatim, reads as well as payments" holds both for the first time; at 46 and at 80 it held reads only.
+    - A-05, from the first clean audit (`9467f16..5c3c536`): G3 summed each class's distinct inputs, so an input sent in two classes counted twice.
+      - G3 now counts one set across all classes (`count_inputs`).
+      - Verbatim and "a Call Proof presented as an Episode Token" get proofs of their own.
+      - The 20 tokens that "from another peer" resends count once.
+    - Every run (P-2), G3 alone on `5c3c536` plus the change (`reports/gate1-logs/g3-1000/`):
+      - Run 1: 2 classes failed on expired proofs. `probe1` confirmed it: refused at 62.3 s of age or more, refused as a replay at 61.3 s or less (lifetime 60 s plus 2 s skew).
+      - Run 2: the VM stopped (FG-1) after all 13 proof classes held.
+      - Run 3: all 22 classes held, but its 1,178 is the sum A-05 found double-counts.
+      - Run 4: all 22 held, 0 of 1,250 accepted, **1,155 distinct inputs** (20 counted once). G3 meets 1,000 in a G3-only run; the Gate 1 suite on one tree is next.
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**

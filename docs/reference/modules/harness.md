@@ -26,7 +26,7 @@ These ship in the library. Only the test images copy the test binaries (`Dockerf
 | Script | Gate or check | Key places |
 |---|---|---|
 | `compose/check.py` | Step 8: volumes, C-POSTURE, flows, the oracle join | `check_join` (`:603`); `JWS` regex (twin of `jws_at`) |
-| `compose/kit.py` | G1 attacks and G3 replays | `attack` (`:322`), `run_test` (`:330`), `controls` (`:388`), `g3_proofs` (`:1511`), `next_poll` (`:1563`), `boot_second_proofs` (`:1601`), `PER_CLASS` (`:58`, R-11) |
+| `compose/kit.py` | G1 attacks and G3 replays | `attack` (`:329`), `run_test` (`:338`), `controls` (`:397`), `g3_proofs` (`:1543`), `next_poll` (`:1604`), `boot_second_proofs` (`:1642`), `PER_CLASS` (`:63`, R-11) |
 | `compose/checks.py` | §3's 79 checks | — |
 | `compose/mutations.py` | G2 | `MUTATIONS` (`:287`) |
 | `compose/sabotage.py` | P-3 proofs for every G1 attack | `SWITCHES` (`:67`), `KIT_SWITCHES` (`:314`), `RUNS` (`:417`), `SABOTAGE_MODULE` (`:466`), `unfinished` (`:839`); R-05 |
