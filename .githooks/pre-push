@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# CLAUDE.md §2: no push of a tip whose tree has not passed the eight-command loop. A tree that
+# already passed (scripts/loop.sh stamps it) pushes at once; otherwise the loop runs now on that
+# tree, exported on its own, so what is pushed is exactly what was tested.
+loop="$(git rev-parse --show-toplevel)/scripts/loop.sh"
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue   # deleting a remote ref tests nothing
+    if [ ! -x "$loop" ]; then
+        echo "pre-push: $loop is missing, so the loop cannot run; push refused" >&2
+        exit 1
+    fi
+    tree=$(git rev-parse --verify "$local_sha^{tree}") || exit 1
+    "$loop" --check "$tree" && continue
+    echo "pre-push: $local_ref ($local_sha, tree $tree) has no passing loop; running it now (about 10 min)" >&2
+    "$loop" --tree "$local_sha" </dev/null >&2 || {
+        echo "pre-push: the loop failed on $local_sha; push refused (CLAUDE.md §2)" >&2
+        exit 1
+    }
+done
+exit 0

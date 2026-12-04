@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# CLAUDE.md §2: no commit without the eight-command loop green on exactly the tree being
+# committed. A tree that already passed (scripts/loop.sh stamps it) commits at once; otherwise
+# the loop runs now, on the working tree if that is what is staged, else on the staged tree alone.
+# Installed by `git config core.hooksPath .githooks` (the project's SessionStart hook sets it).
+tree=$(git write-tree) || exit 1
+loop="$(git rev-parse --show-toplevel)/scripts/loop.sh"
+if [ ! -x "$loop" ]; then
+    echo "pre-commit: $loop is missing, so the loop cannot run; commit refused" >&2
+    exit 1
+fi
+"$loop" --check "$tree" && exit 0
+echo "pre-commit: tree $tree has no passing loop; running the eight commands now (about 10 min)" >&2
+if [ "$("$loop" --worktree-tree)" = "$tree" ]; then
+    "$loop" </dev/null >&2
+else
+    "$loop" --tree "$tree" </dev/null >&2
+fi || {
+    echo "pre-commit: the loop failed; commit refused (CLAUDE.md §2)" >&2
+    exit 1
+}

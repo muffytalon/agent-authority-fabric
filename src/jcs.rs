@@ -175,8 +175,16 @@ pub enum NumberMode {
     SafeInteger,
     /// RFC 8785 fractions and exponents, with magnitude at most 2^53 - 1.
     EcmaSafe,
-    /// Any finite IEEE-754 double (tool results). `int` is set only for safe integers.
+    /// Any finite IEEE-754 double, formatted per RFC 8785. `int` is set only for safe
+    /// integers.
     EcmaAny,
+    /// [`NumberMode::EcmaAny`], except that a plain integer token (no fraction or exponent)
+    /// outside ±(2^53 - 1) keeps its exact digits, of any length (`WEEK2_PLAN.md` J1 (b)).
+    /// Tool results and tool definitions use it, so a 64-bit id survives and a changed big
+    /// integer in a definition changes its digest. `int` stays `None` for such integers, so they
+    /// never serve as amounts. The bytes stay deterministic: leading zeros are rejected, and a
+    /// plain integer beyond the safe range cannot be `-0`.
+    ExactIntegers,
 }
 
 /// Limits and number rules for one parse.
@@ -208,19 +216,34 @@ impl ParseOptions {
         }
     }
 
-    /// The tool-result profile: any finite number, depth 64, and the given size limits.
-    /// Noncharacters are accepted, because results carry arbitrary text from tools.
+    /// The tool-result profile: any finite number, with big plain integers kept exactly
+    /// ([`NumberMode::ExactIntegers`]), depth 64, and the given size limits. Noncharacters are
+    /// accepted, because results carry arbitrary text from tools.
     #[must_use]
     pub const fn result(max_bytes: usize, max_nodes: usize) -> Self {
         Self {
-            numbers: NumberMode::EcmaAny,
+            numbers: NumberMode::ExactIntegers,
             max_bytes,
             max_depth: MAX_DEPTH,
             max_nodes,
             reject_noncharacters: false,
         }
     }
+
+    /// The definition profile for full upstream tool definitions, the lockfile payload and the
+    /// config's `pins` (`WEEK2_PLAN.md` RV4 #13): the result number rules, with
+    /// [`MAX_DEFINITION_BYTES`] and [`MAX_DEFINITION_NODES`]. Definitions hold values such as
+    /// `"minimum": 0.5` and can exceed the request profile's 8192 values.
+    #[must_use]
+    pub const fn definition() -> Self {
+        Self::result(MAX_DEFINITION_BYTES, MAX_DEFINITION_NODES)
+    }
 }
+
+/// Largest input the definition profile accepts (8 MiB).
+pub const MAX_DEFINITION_BYTES: usize = 8 * 1024 * 1024;
+/// Most values, containers included, the definition profile accepts.
+pub const MAX_DEFINITION_NODES: usize = 262_144;
 
 /// A string guaranteed to be in Unicode Normalization Form C.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -377,6 +400,17 @@ impl JcsValue {
     #[must_use]
     pub fn int(value: i64) -> Option<Self> {
         JcsNumber::from_i64(value).map(Self::Number)
+    }
+
+    /// A measurement or a count for a log line: the integer, or `null` past 2^53 - 1, where no
+    /// canonical integer exists. Never for a value a decision depends on, which must fail
+    /// instead (F-03).
+    #[must_use]
+    pub fn measurement(value: u64) -> Self {
+        i64::try_from(value)
+            .ok()
+            .and_then(Self::int)
+            .unwrap_or(Self::Null)
     }
 
     /// The text, if this is a string.
@@ -750,18 +784,160 @@ fn write_value(out: &mut String, value: &JcsValue) {
             }
             out.push(']');
         }
-        JcsValue::Object(object) => {
-            out.push('{');
-            for (index, (key, item)) in object.entries.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_string(out, key.as_str());
-                out.push(':');
-                write_value(out, item);
-            }
-            out.push('}');
+        JcsValue::Object(object) => write_object(out, object),
+    }
+}
+
+fn write_object(out: &mut String, object: &JcsObject) {
+    out.push('{');
+    for (index, (key, item)) in object.entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
+        write_string(out, key.as_str());
+        out.push(':');
+        write_value(out, item);
+    }
+    out.push('}');
+}
+
+/// `text` as a canonical JSON string, normalized to NFC first, appended to `out`.
+fn push_text(out: &mut Vec<u8>, text: &str) {
+    let mut encoded = String::new();
+    write_string(&mut encoded, &nfc(text.to_owned()));
+    out.extend_from_slice(encoded.as_bytes());
+}
+
+/// One canonical JSON object, written member by member straight into bytes, with no tree, so
+/// a reply costs no more than its bytes (R-15). Every object the PEP builds by hand goes
+/// through it, so escaping lives in one place: keys and strings go through the canonical
+/// string encoder after NFC, integers are safe by type, and a value given as bytes must
+/// already be canonical and is spliced as it is, so a tool's result is never parsed twice.
+///
+/// The caller adds members in canonical order: by UTF-16 code units, which for the ASCII keys
+/// the PEP writes is byte order. Nothing checks the order at run time, so nothing here can
+/// fail; instead each function that writes an object has a test that [`canonicalize`] leaves
+/// its output unchanged, hostile strings included.
+#[derive(Debug)]
+#[must_use]
+pub struct ObjectWriter {
+    out: Vec<u8>,
+    empty: bool,
+}
+
+impl ObjectWriter {
+    /// An object with no members yet.
+    pub fn begin() -> Self {
+        Self {
+            out: vec![b'{'],
+            empty: true,
+        }
+    }
+
+    /// Adds `key` with the string `value`.
+    pub fn string(mut self, key: &str, value: &str) -> Self {
+        self.key(key);
+        push_text(&mut self.out, value);
+        self
+    }
+
+    /// Adds `key` with the integer `value`. Every `i32` is a safe integer.
+    pub fn int(mut self, key: &str, value: i32) -> Self {
+        self.key(key);
+        self.out.extend_from_slice(value.to_string().as_bytes());
+        self
+    }
+
+    /// Adds `key` with the string `value`, or `null` if there is none.
+    pub fn string_or_null(self, key: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.string(key, value),
+            None => self.value(key, &JcsValue::Null),
+        }
+    }
+
+    /// Adds `key` with a measurement or a count ([`JcsValue::measurement`]), or `null` if
+    /// there is none.
+    pub fn measurement(self, key: &str, value: Option<u64>) -> Self {
+        let value = value.map_or(JcsValue::Null, JcsValue::measurement);
+        self.value(key, &value)
+    }
+
+    /// Adds `key` with `value`, written canonically.
+    pub fn value(mut self, key: &str, value: &JcsValue) -> Self {
+        self.key(key);
+        let mut text = String::new();
+        write_value(&mut text, value);
+        self.out.extend_from_slice(text.as_bytes());
+        self
+    }
+
+    /// Adds `key` with `object`, written canonically without first cloning it into a value.
+    pub fn object(mut self, key: &str, object: &JcsObject) -> Self {
+        self.key(key);
+        let mut text = String::new();
+        write_object(&mut text, object);
+        self.out.extend_from_slice(text.as_bytes());
+        self
+    }
+
+    /// Adds `key` with the object `inner` has written.
+    pub fn nested(self, key: &str, inner: Self) -> Self {
+        let inner = inner.finish();
+        self.canonical(key, &inner)
+    }
+
+    /// Adds `key` with `bytes`, which must already be canonical JSON. They are spliced as
+    /// they are, without a parse.
+    pub fn canonical(mut self, key: &str, bytes: &[u8]) -> Self {
+        self.key(key);
+        self.out.extend_from_slice(bytes);
+        self
+    }
+
+    /// Adds `key` with an array of strings.
+    pub fn strings<'a>(mut self, key: &str, items: impl IntoIterator<Item = &'a str>) -> Self {
+        self.key(key);
+        self.out.push(b'[');
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            push_text(&mut self.out, item);
+        }
+        self.out.push(b']');
+        self
+    }
+
+    /// Adds `key` with an array of `items`, each already canonical JSON and spliced as it is:
+    /// a value's canonical bytes, or an object another writer finished.
+    pub fn array<T: AsRef<[u8]>>(mut self, key: &str, items: impl IntoIterator<Item = T>) -> Self {
+        self.key(key);
+        self.out.push(b'[');
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push(b',');
+            }
+            self.out.extend_from_slice(item.as_ref());
+        }
+        self.out.push(b']');
+        self
+    }
+
+    /// The finished object.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out.push(b'}');
+        self.out
+    }
+
+    fn key(&mut self, key: &str) {
+        if !self.empty {
+            self.out.push(b',');
+        }
+        self.empty = false;
+        push_text(&mut self.out, key);
+        self.out.push(b':');
     }
 }
 
@@ -837,6 +1013,12 @@ fn safe_integer(negative: bool, magnitude: u64, start: usize) -> Result<JcsNumbe
 fn ecma_number(token: &[u8], start: usize, mode: NumberMode) -> Result<JcsNumber, JcsError> {
     let malformed = JcsError::UnexpectedByte { offset: start };
     let text = core::str::from_utf8(token).map_err(|_| malformed)?;
+    if mode == NumberMode::ExactIntegers && is_unsafe_plain_integer(text) {
+        return Ok(JcsNumber {
+            canonical: text.to_owned(),
+            int: None,
+        });
+    }
     let parsed: f64 = text.parse().map_err(|_| malformed)?;
     if !parsed.is_finite() {
         return Err(JcsError::NumberNotFinite { offset: start });
@@ -858,6 +1040,17 @@ fn ecma_number(token: &[u8], start: usize, mode: NumberMode) -> Result<JcsNumber
         .ok()
         .filter(|i| (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(i));
     Ok(JcsNumber { canonical, int })
+}
+
+/// Whether `text` is a plain integer token (an optional `-`, then digits) outside
+/// ±(2^53 - 1). The parser has already rejected leading zeros.
+fn is_unsafe_plain_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && text.parse::<i64>().map_or(true, |value| {
+            !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value)
+        })
 }
 
 struct Cursor<'a> {
@@ -1237,6 +1430,41 @@ impl Cursor<'_> {
     }
 }
 
+/// What the tests of every [`ObjectWriter`] user share (R-15).
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+pub(crate) mod hostile {
+    /// Text that hand-built JSON gets wrong: quotes and backslashes, every kind of control
+    /// character, the text of a lone-surrogate escape, and text that is not NFC (a combining
+    /// accent, the Angstrom sign), beside DEL, U+2028 and a character outside the BMP. No
+    /// noncharacters: the request profile refuses them on the way in.
+    pub(crate) const TEXT: [&str; 7] = [
+        "plain",
+        "a \"quoted\" \\ back\\slash",
+        "\u{0}\u{1}\u{8}\t\n\u{b}\u{c}\r\u{1f}",
+        r"\ud800 \udfff",
+        "e\u{301} \u{212b}",
+        "\u{7f}\u{2028}\u{2029}\u{1f600}",
+        "",
+    ];
+
+    /// Asserts that `bytes` are canonical JSON: [`super::canonicalize`] leaves them unchanged.
+    pub(crate) fn assert_canonical(bytes: &[u8]) {
+        let canonical = super::canonicalize(bytes)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(bytes)));
+        assert_eq!(
+            String::from_utf8_lossy(&canonical),
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1247,6 +1475,44 @@ impl Cursor<'_> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_object_writer_writes_canonical_json() {
+        for text in hostile::TEXT {
+            let params = parse(br#"{"y":1,"x":[2,"\u00e9"]}"#).unwrap();
+            let out = ObjectWriter::begin()
+                .int("a", i32::MIN)
+                .canonical("b", b"{}")
+                .array("c", [b"1".as_slice(), b"[]"])
+                .value("d", &JcsValue::string(text))
+                .nested("e", ObjectWriter::begin().string(text, text))
+                .object("f", params.as_object().unwrap())
+                .strings("g", [text, text])
+                .string("h", text)
+                .int("i", i32::MAX)
+                .measurement("j", Some(u64::MAX))
+                .measurement("k", None)
+                .measurement("l", Some(7))
+                .string_or_null("m", None)
+                .string_or_null("n", Some(text))
+                .finish();
+            hostile::assert_canonical(&out);
+        }
+        assert_eq!(JcsValue::measurement(u64::MAX), JcsValue::Null);
+        assert_eq!(JcsValue::measurement(1 << 53), JcsValue::Null);
+        assert_eq!(
+            JcsValue::measurement((1 << 53) - 1),
+            JcsValue::int((1 << 53) - 1).unwrap()
+        );
+        assert_eq!(ObjectWriter::begin().finish(), b"{}");
+        assert_eq!(
+            ObjectWriter::begin()
+                .string("e\u{301}", "\u{212b}")
+                .finish(),
+            "{\"\u{e9}\":\"\u{c5}\"}".as_bytes(),
+            "keys and strings are NFC"
+        );
+    }
 
     /// The six-character JSON escape for a UTF-16 code unit given in hex.
     fn u(hex: &str) -> String {
@@ -1613,9 +1879,17 @@ mod tests {
         let fraction = parse_with(b"12.5", &options).unwrap().value;
         assert_eq!(fraction.to_canonical_string(), "12.5");
         assert_eq!(fraction.as_i64(), None);
+        // J1 (b): a big plain integer keeps its digits in results...
         let big = parse_with(b"18446744073709551615", &options).unwrap().value;
-        assert_eq!(big.to_canonical_string(), "18446744073709552000");
+        assert_eq!(big.to_canonical_string(), "18446744073709551615");
         assert_eq!(big.as_i64(), None);
+        // ...where RFC 8785's double formatting, still available as EcmaAny, would round it.
+        let ecma = ParseOptions {
+            numbers: NumberMode::EcmaAny,
+            ..options
+        };
+        let rounded = parse_with(b"18446744073709551615", &ecma).unwrap().value;
+        assert_eq!(rounded.to_canonical_string(), "18446744073709552000");
         let nanos = parse_with(b"1729771234123456789", &options).unwrap().value;
         assert_eq!(nanos.as_i64(), None);
         let safe = parse_with(b"30000.0", &options).unwrap().value;
@@ -1678,6 +1952,85 @@ mod tests {
         }
         let result = ParseOptions::result(1024, 64);
         assert!(parse_with(format!("\"{}\"", u("ffff")).as_bytes(), &result).is_ok());
+    }
+
+    #[test]
+    fn exact_integers_keep_their_digits_and_nothing_else() {
+        let options = ParseOptions::result(1 << 20, 64);
+        let canonical = |text: &str| {
+            parse_with(text.as_bytes(), &options)
+                .unwrap()
+                .value
+                .to_canonical_string()
+        };
+        for kept in [
+            "9007199254740992",
+            "-9007199254740992",
+            "12345678901234567890123",
+            "-18446744073709551616",
+        ] {
+            assert_eq!(canonical(kept), kept);
+            assert_eq!(
+                parse_with(kept.as_bytes(), &options)
+                    .unwrap()
+                    .value
+                    .as_i64(),
+                None
+            );
+        }
+        // Beyond f64's range a plain integer is still exact, of any length.
+        let googol_squared = format!("1{}", "0".repeat(400));
+        assert_eq!(canonical(&googol_squared), googol_squared);
+        // Safe integers, fractions and exponents keep RFC 8785 formatting.
+        assert_eq!(canonical("9007199254740991"), "9007199254740991");
+        assert_eq!(canonical("-0"), "0");
+        assert_eq!(canonical("1.0"), "1");
+        assert_eq!(canonical("1E2"), "100");
+        assert_eq!(
+            canonical("123456789012345678901.0"),
+            "123456789012345680000"
+        );
+        assert_eq!(canonical("1.5e300"), "1.5e+300");
+        assert_eq!(
+            parse_with(b"1e400", &options).unwrap_err(),
+            JcsError::NumberNotFinite { offset: 0 }
+        );
+        // Leading zeros are still rejected, so each integer has one spelling.
+        assert_eq!(
+            parse_with(b"012345678901234567890", &options).unwrap_err(),
+            JcsError::LeadingZero { offset: 1 }
+        );
+        // Canonical output parses back to itself.
+        let doc = br#"{"id":18446744073709551615,"n":[-12345678901234567890,0.5,7]}"#;
+        let once = parse_with(doc, &options)
+            .unwrap()
+            .value
+            .to_canonical_bytes();
+        let twice = parse_with(&once, &options)
+            .unwrap()
+            .value
+            .to_canonical_bytes();
+        assert_eq!(once, twice);
+        assert_eq!(once, doc.to_vec());
+        // The request profile is unchanged: big integers and fractions are refused.
+        assert!(parse(b"18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn definition_profile_accepts_what_definitions_hold() {
+        let options = ParseOptions::definition();
+        assert_eq!(options.max_bytes, MAX_DEFINITION_BYTES);
+        let schema = br#"{"inputSchema":{"properties":{"ratio":{"maximum":18446744073709551615,"minimum":0.5,"type":"number"}},"type":"object"}}"#;
+        let parsed = parse_with(schema, &options).unwrap().value;
+        assert_eq!(parsed.to_canonical_bytes(), schema.to_vec());
+        let many = format!("[{}]", vec!["0"; 10_000].join(","));
+        assert_eq!(parse_with(many.as_bytes(), &options).unwrap().nodes, 10_001);
+        // The request profile refuses both.
+        assert!(parse(schema).is_err());
+        assert!(matches!(
+            parse(many.as_bytes()),
+            Err(JcsError::NodeLimitExceeded { .. })
+        ));
     }
 
     #[test]
