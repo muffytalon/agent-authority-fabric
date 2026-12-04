@@ -18,8 +18,8 @@ through compose/kit.py, judged by the same oracle.
 
 Writes `reports/Gate1 sabotage report.md`. G1 counts only the attacks seen to fail here (the owner's
 decision, 2026-11-30, review R-05); the report lists every attack with no sabotage yet. Exits 0
-only if the baseline held every attack and no sabotage left an attack it aims at unmoved: each is
-aimed at one defence, so a survivor is a blind attack, even if another sabotage catches it. The substitutions fail loudly if
+only if the baseline held every attack, every attack was seen to fail, and no sabotage left an attack
+it aims at unmoved: each is aimed at one defence, so a survivor is a blind attack, even if another sabotage catches it. The substitutions fail loudly if
 the source moves. Takes about 70 minutes. It never touches `src/` here, and no switch exists outside
 the temporary copy.
 
@@ -761,7 +761,9 @@ def write_report(baseline, findings, superseded):
     with open(os.path.join(ROOT, REPORT), "w", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {REPORT}: {proven} of {len(attacks)} attacks caught, {len(unmoved)} results unmoved", flush=True)
-    return len(baseline) == ALL_ATTACKS and not unmoved   # G1 itself counts `proven` (gate1.py)
+    # Every attack must be proven, so an attack whose sabotage stops catching it fails the run rather
+    # than quietly leaving G1's count (gate1.py), whose floor alone would not notice (audit A-04).
+    return len(baseline) == ALL_ATTACKS and held == ALL_ATTACKS and proven == ALL_ATTACKS and not unmoved
 
 
 # --- monitoring ---
