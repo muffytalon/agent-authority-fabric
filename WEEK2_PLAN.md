@@ -1678,6 +1678,7 @@ networks:
       - G3 now counts one set across all classes (`count_inputs`).
       - Verbatim and "a Call Proof presented as an Episode Token" get proofs of their own.
       - The 20 tokens that "from another peer" resends count once.
+      - The flaw came with R-11's kit (`68af5bd`), so the 611 of 2026-11-30, and the 608 to 614 after it, were per-class sums that counted at least 56 inputs twice: the 10 tokens "from another peer" resent and the 46 reads "after exp" replayed again.
     - Every run (P-2), G3 alone on `5c3c536` plus the change (`reports/gate1-logs/g3-1000/`):
       - Run 1: 2 classes failed on expired proofs. `probe1` confirmed it: refused at 62.3 s of age or more, refused as a replay at 61.3 s or less (lifetime 60 s plus 2 s skew).
       - Run 2: the VM stopped (FG-1) after all 13 proof classes held.
