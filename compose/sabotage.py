@@ -17,10 +17,10 @@ through compose/kit.py, judged by the same oracle.
 - **survived:** the attack held with its defence gone, so it has not been shown able to fail.
 
 Writes `reports/Gate1 sabotage report.md`. G1 counts only the attacks seen to fail here (the owner's
-decision, 2026-11-30, review R-05); the report lists every attack with no sabotage yet. Exits 0
+decision, review R-05); the report lists every attack with no sabotage yet. Exits 0
 only if the baseline held every attack and no sabotage left an attack it aims at unmoved: each is
 aimed at one defence, so a survivor is a blind attack, even if another sabotage catches it. The substitutions fail loudly if
-the source moves. Takes about 70 minutes. It never touches `src/` here, and no switch exists outside
+the source moves. It never touches `src/` here, and no switch exists outside
 the temporary copy.
 
 Monitoring. A full run keeps its state in reports/gate1-logs/sabotage.state.json, rewritten
@@ -49,8 +49,8 @@ ALL_ATTACKS = 63          # every attack in compose/kit.py (§3)
 RESULT = re.compile(r"^(ok  |FAIL) ((?:C-[A-Z]+) .+?) \[(.+?)\](?:: (.*))?$")
 STATE = "reports/gate1-logs/sabotage.state.json"
 NO_VERDICT = ("did not run", "timed out")   # the attack was never observed: a resume runs its run again
-BASELINE_LIMIT_S = 2400   # every attack, about 15 minutes
-RUN_LIMIT_S = 900         # one sabotage's attacks, about 75 seconds
+BASELINE_LIMIT_S = 2400   # every attack; a hang ends as "timed out", which a resume runs again
+RUN_LIMIT_S = 900         # one sabotage's attacks, the same way
 # What a run depends on: the images' build inputs (Dockerfile, .dockerignore), the stack and its
 # configs, and the Python that drives and judges it, this file's switches included. A change to
 # anything else, a document or a report, leaves an unfinished run resumable.

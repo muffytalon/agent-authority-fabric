@@ -182,7 +182,7 @@ def main():
     accepted = last(r"G3 attempts, (\d+) accepted", kit_text, "?")
     attempts = int(last(r"(\d+) G3 attempts", kit_text, "0"))
     # Only distinct inputs count toward G3, and only attacks seen to fail with their defence removed
-    # count toward G1 (the owner's decision, 2026-11-30; review R-11 and R-05, team rules P-4 and P-3).
+    # count toward G1 (the owner's decision; review R-11 and R-05, team rules P-4 and P-3).
     distinct = int(last(r"(\d+) distinct G3 inputs", kit_text, "0"))
     proven = int(last(r"(\d+) of \d+ [^*.]*?attacks were seen to fail", sabotage_report(), "0"))
     mut_status, mut_text, _ = results["mutations"]

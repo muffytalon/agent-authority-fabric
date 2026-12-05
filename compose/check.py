@@ -60,8 +60,8 @@ def dc(*args, **kwargs):
 
 def past_boot_second():
     """Waits out the broker's boot second, after anything that starts or restarts the broker: it
-    refuses a Call Proof issued in that second (R1, FG-3). Its twin is the replay cache's cutoff,
-    which `Broker::open` starts at its boot second (src/stubs/broker.rs)."""
+    refuses a Call Proof issued in that second (R1, FG-3). Its twin is the cutoff in
+    `ReplayCache::admit` (src/tokens.rs), set to the boot second that `Broker::open` passes it."""
     time.sleep(1.1)
 
 

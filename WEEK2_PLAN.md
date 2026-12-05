@@ -1684,6 +1684,10 @@ networks:
       - Run 2: the VM stopped (FG-1) after all 13 proof classes held.
       - Run 3: all 22 classes held, but its 1,178 is the sum A-05 found double-counts.
       - Run 4: all 22 held, 0 of 1,250 accepted, **1,155 distinct inputs** (20 counted once). G3 meets 1,000 in a G3-only run; the Gate 1 suite on one tree is next.
+  - **Audit A-11 and A-12 (2026-12-05), from the first clean audit (`9467f16..5c3c536`).** Comments only; no behaviour changed.
+    - A-11 (P-10): the dates, timings and run observation in the comments of `compose/gate1.py`, `compose/sabotage.py` and `compose/kit.py` are gone, and each comment gives its reason instead. A sweep found more of the same kind, fixed too: two in `kit.py`'s `boot_second_proofs` docstring, the date in `latency.py`'s usage, and `sabotage.py`'s two time limits.
+      - What the comments said, kept here: a full sabotage run took about 70 minutes, its baseline about 15 and each sabotage about 75 s; a boot-second landing gave 1 to 7 proofs; `docker compose up` took about 4 s; on a CI runner the broker took more than the 2 s a fixed burst covered.
+    - A-12 (P-9): the boot-second cutoff in `ReplayCache::admit` (`src/tokens.rs`) names its twin, `past_boot_second` in `compose/check.py`, and that docstring now names `ReplayCache::admit`. The glossary's pin moved to `:1327`.
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**
