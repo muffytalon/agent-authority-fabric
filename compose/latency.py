@@ -28,7 +28,7 @@ output.
 
 Diagnostic switches, none of them part of a G4 record:
 - PEP_LOAD_RAW=DIR writes each run's calls, probes and full logs to DIR, so a stall can be split
-  hop by hop (WEEK2_PLAN §4, Step 11, 2026-11-24).
+  hop by hop (WEEK2_PLAN §4, Step 11).
 - PEP_LOAD_DISK_PROBE=0 leaves out the disk probe.
 - PEP_LOAD_EXTRA_COMPOSE=FILE[:FILE] layers compose overrides on top.
 - PEP_LOAD_GAP_MS other than 250 changes the load.

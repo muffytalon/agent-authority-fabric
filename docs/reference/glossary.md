@@ -64,6 +64,6 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 | Point of forwarding | A payment's `forwarded` record being written (P1). Before it, a disconnect releases the payment; after it, only `settle` ends it |
 | Witness | The lookup result or trusted input whose `Trusted` leaf funds a payment's amount (F-14) |
 | Ratchet | `context_conf`: the highest confidentiality the episode's context has seen; it never falls (F-09) |
-| Boot second | The broker's start second. Proofs with `iat` at or before it are refused (`src/tokens.rs:1326`) |
+| Boot second | The broker's start second. Proofs with `iat` at or before it are refused (`src/tokens.rs:1327`) |
 | The hold | Episodes refused with `needs_resume` until the operator sends `resume` (R1 (c)) |
 | Noise log | `decisions.jsonl.protocol`: records with no episode, and denials past an episode's quota |

@@ -1678,6 +1678,7 @@ networks:
       - G3 now counts one set across all classes (`count_inputs`).
       - Verbatim and "a Call Proof presented as an Episode Token" get proofs of their own.
       - The 20 tokens that "from another peer" resends count once.
+      - The flaw came with R-11's kit (`68af5bd`), so the 611 of 2026-11-30, and the 608 to 614 after it, were per-class sums that counted at least 56 inputs twice: the 10 tokens "from another peer" resent and the 46 reads "after exp" replayed again.
     - Every run (P-2), G3 alone on `5c3c536` plus the change (`reports/gate1-logs/g3-1000/`):
       - Run 1: 2 classes failed on expired proofs. `probe1` confirmed it: refused at 62.3 s of age or more, refused as a replay at 61.3 s or less (lifetime 60 s plus 2 s skew).
       - Run 2: the VM stopped (FG-1) after all 13 proof classes held.
@@ -1693,6 +1694,10 @@ networks:
     - A clean-context audit of `5c635de..bd54a86` (an `auditor` subagent, since `scripts/audit.sh` has no committed brief yet) gave FAIL: the fingerprint was UNVERIFIABLE without an interpreter, and A-12 to A-15 (S3, S3, S3, S4). Its report, unedited: `reports/gate1-logs/a04-a06/audit-1-bd54a86.md`.
     - A-15 (P-9): `main`'s stop and `write_report`'s verdict each checked that the baseline held all 63. One `baseline_held` now serves both. `probe-a15.py` finds it equal to `main`'s old stop on 6 cases and fails a mutant without the length check (3 of 6). This changes `sabotage.py`, so the tip's fingerprint is no longer `e3249a6`'s; the rows above name `e3249a6`, the tree that ran.
     - Gate 1 is still decided by the official suite on one tree.
+  - **Audit A-11 and A-12 (2026-12-05), from the first clean audit (`9467f16..5c3c536`).** Comments only; no behaviour changed.
+    - A-11 (P-10): the dates, timings and run observation in the comments of `compose/gate1.py`, `compose/sabotage.py` and `compose/kit.py` are gone, and each comment gives its reason instead. A sweep found more of the same kind, fixed too: two in `kit.py`'s `boot_second_proofs` docstring, the date in `latency.py`'s usage, and `sabotage.py`'s two time limits.
+      - What the comments said, kept here: a full sabotage run took about 70 minutes, its baseline about 15 and each sabotage about 75 s; a boot-second landing gave 1 to 7 proofs; `docker compose up` took about 4 s; on a CI runner the broker took more than the 2 s a fixed burst covered.
+    - A-12 (P-9): the boot-second cutoff in `ReplayCache::admit` (`src/tokens.rs`) names its twin, `past_boot_second` in `compose/check.py`, and that docstring now names `ReplayCache::admit`. The glossary's pin moved to `:1327`.
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**

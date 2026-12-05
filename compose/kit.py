@@ -1598,7 +1598,7 @@ def g3_proofs():
         replay_class("issued in the broker's boot second", enough(landed), "call proof refused")
 
 
-BOOT_RESTARTS = 8   # a landing gives 1 to 7 proofs, and the class needs MIN_DISTINCT; each restart is slow
+BOOT_RESTARTS = 8   # a landing gives few proofs, and the class needs MIN_DISTINCT; each restart is slow
 
 
 def next_poll(server_id, timeout_s=15):
@@ -1644,10 +1644,10 @@ def boot_second_proofs():
     if the logs show the cutoff wrong.
 
     Reads run across a restart until the broker is healthy and its boot second has passed, however
-    slowly it starts (on a CI runner, more than the 2 s that a fixed burst used to cover). The
+    slowly it starts (a fixed burst could end before a slow runner's broker was up). The
     restart comes just after a drift poll of `a` (step 10), and by `docker start`: a poll while the
     broker is down suspends `a` until the next succeeds, 4 to 6 s apart, so no read would reach the
-    broker in its boot second, and `docker compose up` alone took about 4 s. A restart can still
+    broker in its boot second, and `docker compose up` is seconds slower (FG-5). A restart can still
     miss: the boot second ends when the clock's second does, perhaps before the first read after
     the bind, or the broker is down past the next poll. Then it restarts again."""
     gathered = []

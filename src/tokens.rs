@@ -1323,6 +1323,7 @@ impl ReplayCache {
     /// Admits a `jti` once, atomically: of two identical proofs checked at the same moment,
     /// exactly one passes.
     fn admit(&self, jti: &str, iat: u64, exp: u64, now: u64) -> Result<(), TokenError> {
+        // Its twin: `past_boot_second` in compose/check.py waits out this second (P-9).
         if iat <= self.boot_second {
             return Err(TokenError::BeforeBoot);
         }
