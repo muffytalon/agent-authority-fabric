@@ -28,18 +28,20 @@ A map of the Week 2 build. Each level adds detail, and every claim points at cod
 | [runbooks/gate1-suite.md](runbooks/gate1-suite.md) | You're running or re-running Gate 1 |
 | [runbooks/g4-latency.md](runbooks/g4-latency.md) | You're running G4, or a run missed |
 | [runbooks/ci.md](runbooks/ci.md) | CI failed, or you're changing the workflow |
+| [runbooks/audit.md](runbooks/audit.md) | An audit report came back, or the audit refused a push (CLAUDE.md §5) |
 
 ## Reading order for a new engineer
 1. `SPEC.md` §1 and §3.3 to §3.4.
 2. [architecture.md](architecture.md), then [threat-model.md](threat-model.md).
-3. [invariants.md](invariants.md), with CLAUDE.md §4 open beside it.
+3. [invariants.md](invariants.md), with CLAUDE.md §4 (`.claude/rules/security-invariants.md`) open beside it.
 4. [modules/engine.md](modules/engine.md), then [modules/episodes.md](modules/episodes.md).
 5. `reports/Week2 adversarial review.md`, for what is known to be wrong.
 
 ## Source documents
 | Document | Holds |
 |---|---|
-| `CLAUDE.md` | Coding rules and the invariants F-03 to F-16; it imports `docs/team/MEMORY.md` |
+| `CLAUDE.md` | The table of contents: §0 imports `docs/team/MEMORY.md`, §1 is the overview, and §2 to §4 point to `.claude/rules/` |
+| `.claude/rules/` | The loop (§2, `verification-loop.md`), the coding rules (§3, `rust-coding.md`), the invariants F-03 to F-16 (§4, `security-invariants.md`) and the audit gate (§5, `audit-gate.md`), loaded in every session |
 | `SPEC.md` | Architecture, digests, token and proof profiles, the roadmap |
 | `WEEK2_PLAN.md` | The decision register (§1), build order (§2), interfaces (§2a), the Gate 1 suite (§3), containers (§4), forward constraints (§5) and the as-built log |
 | `reports/Gate1 *.md` | Gate 1's results, latency, mutation and sabotage reports |

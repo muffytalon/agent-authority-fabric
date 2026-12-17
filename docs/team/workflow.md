@@ -1,6 +1,6 @@
 # Workflow
 
-How a session works on this repo. The rules in CLAUDE.md come first; this file adds the order of work, the gates on each step, and what to record.
+How a session works on this repo. The rules in CLAUDE.md and the `.claude/rules/` files it lists come first; this file adds the order of work, the gates on each step, and what to record.
 
 ## A change, start to finish
 1. **Read first.**
@@ -18,6 +18,7 @@ How a session works on this repo. The rules in CLAUDE.md come first; this file a
    - A fixed finding is marked fixed in the review report, with the commit.
    - Anything that generalizes becomes a principle or a footgun (the ratchet).
 8. **Commit and push only when the owner asks.**
+   - Before a push, run `scripts/audit.sh <upstream tip>..HEAD` in the background. A separate, clean session audits the range, and the push needs its PASS (CLAUDE.md §5). A FAIL, or a range that changes guard or owner-owned files, goes to the owner with the report.
    - End the commit message with the attribution line in force.
    - Never commit secrets or `.claude/settings.local.json`.
 
@@ -43,6 +44,7 @@ How a session works on this repo. The rules in CLAUDE.md come first; this file a
 |---|---|
 | Temporary files, probe trees, captures | The session scratchpad |
 | Gate logs and diagnostics | `reports/gate1-logs/` (gitignored) |
+| Audit reports | `reports/gate1-logs/audits/<tip>.md` (gitignored) |
 | Results others will read | `reports/*.md` |
 | Team rules | `docs/team/` |
 | Code reference | `docs/reference/` |

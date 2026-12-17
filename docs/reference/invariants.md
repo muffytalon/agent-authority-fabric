@@ -1,6 +1,6 @@
 # Invariants mapped to code (L1)
 
-CLAUDE.md §4 holds the rules. This page says where each one lives, which tests hold it, and what the 2026-11-29 review found. Status: **verified** means read against the code in the review; **gap** means an open finding; **not re-read** means the review relied on earlier reviews and existing tests.
+CLAUDE.md §4 (`.claude/rules/security-invariants.md`) holds the rules. This page says where each one lives, which tests hold it, and what the 2026-11-29 review found. Status: **verified** means read against the code in the review; **gap** means an open finding; **not re-read** means the review relied on earlier reviews and existing tests.
 
 | Rule | Lives in | Tests | Status |
 |---|---|---|---|
