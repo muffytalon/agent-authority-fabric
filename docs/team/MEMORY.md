@@ -18,6 +18,7 @@ CLAUDE.md imports this file, so every session starts from it. Entries only tight
 | P-10 | A comment states what the code does and why. Dates, run counts and timings on this machine go in commits and the plan, never in code. | Round 5 |
 | P-11 | Probe a suspected flaw before reporting it: a failing test or a reproduction beats an argument. | review method |
 | P-12 | Certainty over reasoning: whenever a run, probe or check can settle a question, run it, and never argue that an old result still holds. Reasoning picks what to run and speeds the work; it never stands in for the run, and a prediction never grows a fix. | the owner, 2026-12-03 |
+| P-13 | A trusted uid never runs what a less trusted uid can write: no git in a repo it does not own (the repo's config runs commands), and no build or test of that uid's code. Work crosses to it only as data, such as a git bundle. | D7 review (R9) |
 
 ## Footguns
 
@@ -36,7 +37,7 @@ One line each here; the evidence for each is in [footguns.md](footguns.md).
 | FG-9 | A journal hole (a NUL with data after it) is kept as `journal.jsonl.hole-N` and holds every start until `resume` (R-01, fixed). Never delete a `.hole-N` copy before the operator has checked it against the broker's log. |
 | FG-10 | CLAUDE.md uses CRLF line endings. Edit it with a CRLF-aware tool. |
 | FG-11 | Cargo trusts mtimes, and Docker's COPY preserves them, so a stale cached binary can ship. The Dockerfile touches the sources to prevent it. Never remove that. |
-| FG-12 | The e2e and RV5 worlds run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it outside tests. |
+| FG-12 | The e2e and RV5 worlds, and the D2 spike's run against the real PEP (`spikes/d2-transport/real_pep.py`), run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it anywhere else. |
 | FG-13 | The project's cargo-check hooks run in `$CLAUDE_PROJECT_DIR`, the main clone, so they never check an edit made in a second worktree. The VM has about 3.5 GB, so a cargo build beside a Compose image build can run it out of memory. A second worktree checks its own edits, and runs cargo only when no gate run is live. |
 | FG-14 | `docs/reference` pins lines two ways: `path:N`, and a bare `:N` under a heading or in a row that names the file. A remap that handles only `path:N` leaves the bare pins behind. Remap both, then check each pin against the symbol its row names (R-23). |
 | FG-15 | Every checkout builds into the one `CARGO_TARGET_DIR`, and cargo tells checkouts of the crate apart only by mtime, so cargo in a tree older than another checkout's last build runs that checkout's code. `scripts/loop.sh` touches the sources first (R-24); before cargo by hand in a second checkout, touch its `.rs` files. |

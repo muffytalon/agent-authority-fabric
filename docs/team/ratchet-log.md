@@ -11,3 +11,9 @@ Append-only. One line for every rule added, tightened, loosened or removed in [M
 | 2026-11-30 | added | FG-13 | Two sessions at once: a worktree's edits are outside the hooks, and cargo beside an image build risks the VM's memory | — |
 | 2026-12-04 | tightened | Workflow 3: every pushed range gets a clean-session audit (CLAUDE.md §5) | The owner, 2026-12-03: "Use a second, clean session to audit the work of the first. Never accept 'done' without proof" | — (tightening needs no approval) |
 | 2026-12-04 | added | FG-16 | A pre-push edit took effect for a live session mid-push (footguns.md) | — |
+| 2026-11-29 | added | Workflow 1 to 6 | The Week 2 adversarial review, with P-1 to P-11 (commit 0bfa22b). Logged late, with A-08's commit (sweep for audit A-09) | — |
+| 2026-12-03 | added | P-12 | The owner, 2026-12-03: certainty over reasoning (commit 5c61f99). Logged late, with A-08's commit (audit A-09) | — |
+| 2026-12-03 | tightened | FG-2: any other session's work perturbs a G4 block, not only analysis scripts | footguns.md FG-2, "It is not only scripts (2026-12-01)": 4 of 5 G4 misses fell while another session was active (commit 5c61f99). Logged late, with A-08's commit (audit A-09) | — |
+| 2026-12-03 | added | FG-14, FG-15 | R-23 (bare line pins) and R-24 (one target dir, many checkouts) in the review (commit 5fe08cc). Logged late, with A-08's commit (audit A-09) | — |
+| 2026-12-17 | loosened | FG-12: the D2 spike's real-PEP runner (`spikes/d2-transport/real_pep.py`) may set `test_shared_uids`, beside the e2e and RV5 worlds | Audit A-08 of `9467f16..5c3c536`: the spike set the flag outside tests. It runs every component as one user in a fresh temporary directory, as the test worlds do | The owner, 2026-12-05: "Approve spike" |
+| 2026-12-17 | added | P-13 | The owner, 2026-12-05: retro practice 18, from the D7 review; probe R9 (core.fsmonitor ran on a plain `git status`) | — (adding needs no approval) |

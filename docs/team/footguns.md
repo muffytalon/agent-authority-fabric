@@ -51,7 +51,7 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What to do.** The Dockerfile `touch`es the sources before building (`Dockerfile`, build stage). After any sabotage or probe build, confirm with `strings` on the binary.
 
 ## FG-12: one uid for everything
-- **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it.
+- **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it. So does the D2 spike's `spikes/d2-transport/real_pep.py`, which runs the real PEP the same way (the owner's approval, 2026-12-05, audit A-08).
 - **What to do.** Never set the flag in Compose or production, and never copy a test config there.
 
 ## FG-13: a second worktree is outside the hooks, and the VM is small
