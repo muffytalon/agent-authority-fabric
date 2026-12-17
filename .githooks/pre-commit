@@ -10,7 +10,7 @@ if [ ! -x "$loop" ]; then
     exit 1
 fi
 "$loop" --check "$tree" && exit 0
-echo "pre-commit: tree $tree has no passing loop; running the eight commands now (about 10 min)" >&2
+echo "pre-commit: tree $tree has no passing loop; running the eight commands now" >&2
 if [ "$("$loop" --worktree-tree)" = "$tree" ]; then
     "$loop" </dev/null >&2
 else

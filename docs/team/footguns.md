@@ -51,7 +51,7 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What to do.** The Dockerfile `touch`es the sources before building (`Dockerfile`, build stage). After any sabotage or probe build, confirm with `strings` on the binary.
 
 ## FG-12: one uid for everything
-- **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it.
+- **What happens.** `tests/e2e.rs` and `tests/rv5_attacks.rs` run every component as the test user, so the control socket's peer check passes for the agent. Since the R-03 fix, the PEP refuses that unless the config sets `"test_shared_uids": true`, and those worlds set it. So does the D2 spike's `spikes/d2-transport/real_pep.py`, which runs the real PEP the same way (the owner's approval, 2026-12-05, audit A-08).
 - **What to do.** Never set the flag in Compose or production, and never copy a test config there.
 
 ## FG-13: a second worktree is outside the hooks, and the VM is small
@@ -68,3 +68,8 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What happens.** CLAUDE.md §2 puts every build in `$HOME/.cargo-target/pep-sidecar`. Cargo hashes a path package relative to its root, so the main clone, a worktree and a probe tree build the same artifact names, and it judges them fresh by comparing source mtimes with the last build. A tree whose files are older than another checkout's last build gets that checkout's binaries, and its clippy results from cache.
 - **How it showed.** 2026-12-03: the probe tree (`5a8c12b` and a new test) built at 06:19; the loop in `../agent-authority-fabric-r07` at 06:26, on files last edited 2026-12-01, ran the probe's test binary, so a test of a fix failed with the old code (R-24).
 - **What to do.** `scripts/loop.sh` touches every Rust source of the tree it tests before its first step. Before cargo by hand in a second checkout, run `find src tests -name '*.rs' -exec touch {} +`.
+
+## FG-16: the main clone's gates are every session's gates
+- **What happens.** Git runs `.githooks/` and Claude Code runs `.claude/hooks/` from the main clone's working tree. An edit to them takes effect at once, before review or commit, for every live session. Bash reads a hook script as it runs, so a hook edited while another session's git runs it can run a mix of old and new lines.
+- **How it showed.** 2026-12-04: this session's first edit of `.githooks/pre-push` (the audit gate) landed at 08:49:38. Another session's `git push` updated the remote at 08:49:42. No audit report exists, so that push most likely ran the old hook. From then on, every session's push needed an audit stamp that no one had yet reviewed.
+- **What to do.** Build and test gate changes in a copy or a scratch clone, as `scripts/audit_test.py` does. Tell the other live sessions before changing a hook in the main clone, and change it only when none is committing or pushing.

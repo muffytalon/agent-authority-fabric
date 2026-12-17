@@ -18,6 +18,7 @@ CLAUDE.md imports this file, so every session starts from it. Entries only tight
 | P-10 | A comment states what the code does and why. Dates, run counts and timings on this machine go in commits and the plan, never in code. | Round 5 |
 | P-11 | Probe a suspected flaw before reporting it: a failing test or a reproduction beats an argument. | review method |
 | P-12 | Certainty over reasoning: whenever a run, probe or check can settle a question, run it, and never argue that an old result still holds. Reasoning picks what to run and speeds the work; it never stands in for the run, and a prediction never grows a fix. | the owner, 2026-12-03 |
+| P-13 | A trusted uid never runs what a less trusted uid can write: no git in a repo it does not own (the repo's config runs commands), and no build or test of that uid's code. Work crosses to it only as data, such as a git bundle. | D7 review (R9) |
 
 ## Footguns
 
@@ -36,10 +37,11 @@ One line each here; the evidence for each is in [footguns.md](footguns.md).
 | FG-9 | A journal hole (a NUL with data after it) is kept as `journal.jsonl.hole-N` and holds every start until `resume` (R-01, fixed). Never delete a `.hole-N` copy before the operator has checked it against the broker's log. |
 | FG-10 | CLAUDE.md uses CRLF line endings. Edit it with a CRLF-aware tool. |
 | FG-11 | Cargo trusts mtimes, and Docker's COPY preserves them, so a stale cached binary can ship. The Dockerfile touches the sources to prevent it. Never remove that. |
-| FG-12 | The e2e and RV5 worlds run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it outside tests. |
+| FG-12 | The e2e and RV5 worlds, and the D2 spike's run against the real PEP (`spikes/d2-transport/real_pep.py`), run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it anywhere else. |
 | FG-13 | The project's cargo-check hooks run in `$CLAUDE_PROJECT_DIR`, the main clone, so they never check an edit made in a second worktree. The VM has about 3.5 GB, so a cargo build beside a Compose image build can run it out of memory. A second worktree checks its own edits, and runs cargo only when no gate run is live. |
 | FG-14 | `docs/reference` pins lines two ways: `path:N`, and a bare `:N` under a heading or in a row that names the file. A remap that handles only `path:N` leaves the bare pins behind. Remap both, then check each pin against the symbol its row names (R-23). |
 | FG-15 | Every checkout builds into the one `CARGO_TARGET_DIR`, and cargo tells checkouts of the crate apart only by mtime, so cargo in a tree older than another checkout's last build runs that checkout's code. `scripts/loop.sh` touches the sources first (R-24); before cargo by hand in a second checkout, touch its `.rs` files. |
+| FG-16 | Hooks in the main clone's working tree gate every live session the moment they are edited, unreviewed. A hook edited mid-run can run a mix of old and new lines. Change gates in a copy, and only when no session is committing or pushing. |
 
 ## Workflow
 
@@ -48,6 +50,7 @@ Details: [workflow.md](workflow.md) and [review-protocol.md](review-protocol.md)
 1. After every edit, run CLAUDE.md §2's eight commands. All eight must pass with zero warnings.
 2. Commit or push only when the owner asks, and create a branch first when on `main`.
 3. Every PR gets the adversarial review, with as many rounds as its blast radius calls for (review-protocol.md).
+   Every pushed range also gets a clean-session audit (CLAUDE.md §5). Nothing is done on a session's own word.
 4. Each finding has an ID, a severity, a `file:line` and evidence (a probe where possible). A fixed finding that generalizes adds a principle or a footgun here.
 5. Gate runs are recorded whole (P-2), and every report says which tree each suite ran on.
 6. Keep temporary files in the session scratchpad. Never run `rm -rf` outside it, and never remove every container: scope Docker cleanup to one project.
