@@ -168,7 +168,7 @@ CASES = [
     (f"tail -50 .git/{LOOP_DIR}/x.log > /tmp/x.txt", 0),
     (f"grep -rn {AUDIT_DIR} docs/ > /tmp/hits.txt", 0),
     (f"cat >> notes.md <<'EOF'\nthe owner runs scripts/audit.sh {OWNER} when BASE has no brief\nEOF", 2),
-    # round 5: shells read as bash reads them. Each of these, run by real git, skipped a hook
+    # Shells read as bash reads them. Each of these, run by real git, skipped a hook
     # (step2-wip/gate7/edge_probe.py --real); the meta-audit's V-01 and V-02 forms first
     (f"{G} -c '{HOOKS}=' push origin main", 2),
     (f"{G} config --unset '{HOOKS}' && {G} push origin main", 2),
@@ -242,7 +242,7 @@ CASES = [
     (f"{G} -c user.name=x -c alias.p='!sh' status", 2),                       # every -c counts, not the first
     (f"{G} config --file $(echo f) alias.x y", 2),                           # a $( ) is one word
     (f'"{G}" config {HOOKS} /dev/null', 2),                                  # a quoted name is a git call
-    # round 6: one case for each defence meta-audit 6 found no case for (X-03, G01 to G06)
+    # One case for each defence that had none (X-03, G01 to G06)
     (f"{G} -c includeIf.onbranch:main.path=/tmp/f push origin main", 2),     # includeIf keys
     (f"{G} config --rename-section x core", 2),                              # rename-section's new name
     (f"{G} config --type path {HOOKS} /dev/null", 2),                        # --type takes the next word
@@ -252,12 +252,12 @@ CASES = [
     # X-05: the line check, which skips a line with neither commit nor push, is the only check that
     # sees a git behind a wrapper named by its path: one case for each word it looks for
     (f'/usr/bin/env -i PATH="$PATH" {G} commit -n -m x', 2),
-    # round 7 (meta-audit 7, Y-04): git config --edit, in every spelling, with or without an editor set
+    # Y-04: git config --edit, in every spelling, with or without an editor set
     (f"{G} config --edit", 2),
     (f"GIT_EDITOR='sed -i s/githooks/x/' {G} config --edit", 2),
     (f"{G} config -e", 2),
     (f"{G} config edit", 2),
-    # round 8 (meta-audit 8, Z-02): git config's options are read as git reads them: an exact name or any
+    # Z-02: git config's options are read as git reads them: an exact name or any
     # unique prefix of one, short options bundled, and the word an option takes
     (f"{G} config --ed", 2),
     (f"{G} config --edi", 2),
@@ -300,7 +300,7 @@ CASES = [
     (f"{G} config --rem core && {G} push origin main", 2),
     (f"{G} config --unset-a {HOOKS} && {G} push origin main", 2),
     (f"{G} config -- {HOOKS} .githooks", 0),                                 # -- ends the options
-    # round 9 (meta-audit 9, AA-01): git reads options only up to the first other word, so an
+    # AA-01: git reads options only up to the first other word, so an
     # option-shaped word after the key is a value; and it drops a -- that is config's first word
     (f"{G} config {HOOKS} --get", 2),                                        # sets the key to --get
     (f"{G} config {HOOKS} -t x", 2),
@@ -533,10 +533,10 @@ def main():
         matchers = [h.get("matcher", "") for h in settings["hooks"]["PreToolUse"]
                     if any("loop_guard.py" in c.get("command", "") for c in h.get("hooks", []))]
         seen = {tool for m in matchers for tool in m.split("|")}
-        ok = {"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"} <= seen
+        ok = {"Bash", "Monitor", "Write", "Edit", "MultiEdit", "NotebookEdit"} <= seen
         failures += not ok
         total += 1
-        print(f"{'ok  ' if ok else 'FAIL'} the guard's PreToolUse matcher covers Bash, Write and Edit: {matchers}")
+        print(f"{'ok  ' if ok else 'FAIL'} the guard's PreToolUse matcher covers Bash, Monitor, Write and Edit: {matchers}")
         print(f"{total - failures} of {total} cases as expected")
         return 1 if failures else 0
 
