@@ -8,8 +8,8 @@ the loop gate holds for every commit and push.
   (`\x2d`, `\055`); it reads `$$'` as a `$` and an ANSI-C string, where bash reads `$$` and a plain
   quote; it keeps the `$` of a `$"..."` string, which bash drops; it does not expand braces
   (`{push,push}`); it joins every `\`-newline before it reads, even at the end of a comment, where
-  bash ends the comment and runs the next line; it can misread a heredoc whose delimiter is quoted in
-  part (`<<E"OF"`) inside `$( )`; and it takes for git only a name that stands whole (see GIT below).
+  bash ends the comment and runs the next line; and it takes for git only a name that stands whole
+  (see GIT below).
   The runbook (docs/reference/runbooks/audit.md) lists these under "What it cannot stop".
 - Refuses the git hook bypasses: `--no-verify` (any prefix git takes) and `git commit -n`; a
   `core.hooksPath` other than `.githooks`, set, unset or removed by git config, or by `-c` or
@@ -83,7 +83,10 @@ GIT_ADD = re.compile(START + GIT + r"(?:\s+-[cC]\s+" + WORD + r")*\s+add\b", re.
 NO_VERIFY_LINE = re.compile(r"\bgit\b[^\n;&|]*?\s(commit|push)\b([^\n;&|]*)")
 SHELL_STRING = re.compile(r"\b(?:(?:ba|da|z|k)?sh\s+(?:-\w+\s+)*-\w*c|eval|env\s+(?:-\w+\s+)*(?:-S|--split-string=?))"
                           r"\s*(?:'([^']*)'|\"((?:\\.|[^\"\\])*)\")")
-HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;&|<>()'\"]+))")
+# A heredoc's operator and its delimiter word, which may be quoted whole or in part (<<'EOF', <<E"OF",
+# <<\EOF); bash removes the quotes and the \ to get the closing line (heredoc_delimiter).
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?P<word>(?:'[^'\n]*'|\"(?:\\.|[^\"\\\n])*\"|\\[^\n]|[^\s;&|<>()'\"\\])+)")
+HEREDOC_PART = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"|\\(.)|([^'\"\\]+)")
 GIT_CONFIG_FILE = re.compile(r"(?:\.git/(?:worktrees/[^/\s]+/)?config|\.gitconfig|\.config/git/config)\b")
 GIT_ENV_CONFIG = re.compile(r"\bGIT_CONFIG_(?:COUNT|KEY_\w+|VALUE_\w+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)\b")
 OWNER_ACCEPT = re.compile(r"audit\.sh\b[^\n]*-(?:accept|passphrase)\b")
@@ -150,6 +153,19 @@ def passed(repo, loop, tree):
     return bool(tree) and subprocess.run([loop, "--check", tree], cwd=repo, stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          timeout=30).returncode == 0
+
+
+def heredoc_delimiter(word):
+    """A heredoc's delimiter word as bash reads its closing line: quotes and \\ removed, so <<E"OF",
+    <<'E'OF and <<\\EOF all close at a line `EOF`. In double quotes a \\ goes only before $ ` " \\."""
+    out = []
+    for m in HEREDOC_PART.finditer(word):
+        single, double, escaped, plain = m.groups()
+        if double is not None:
+            out.append(re.sub(r"\\([$`\"\\])", r"\1", double))
+        else:
+            out.append(next(g for g in (single, escaped, plain) if g is not None))
+    return "".join(out)
 
 
 def lex(text):
@@ -241,7 +257,7 @@ def lex(text):
             word_start = True
         elif c == "<" and HEREDOC.match(text, i):
             m = HEREDOC.match(text, i)
-            heredocs.append((next(g for g in m.group(2, 3, 4) if g is not None), m.group(1) == "-"))
+            heredocs.append((heredoc_delimiter(m.group("word")), m.group(1) == "-"))
             mark(i, m.end(), "C", d)
             i = m.end()
             word_start = False
@@ -561,16 +577,20 @@ def writes_into(place, command, code):
 
 def bypasses(command, level=0, data=False):
     """Refuse the hook bypasses in `command`, in the plain strings it hands to `bash -c` or `eval` (see
-    the module's docstring for which), and in its heredoc bodies. Returns the git commit and push invocations at its code positions, with their flags.
+    the module's docstring for which), and in its heredoc bodies. Returns the git commit and push
+    invocations at its code positions, with their flags, and those in its shell strings and bodies.
     A heredoc body (`data`) is checked for bypasses as a possible script; the checks of what the whole
     command writes or names ran on the command that holds it."""
     command = re.sub(r"\\\r?\n", "", command)   # bash drops a \ and its newline: --no-ver\<newline>ify is one word
     kind, depth, bodies = lex(command)
+    # A commit or push in a shell string or a heredoc body counts as this command's own: a body may
+    # be a script fed to a shell, so its calls get the loop and audit checks too (erring closed).
+    inner = []
     if level < 3:
         for m in SHELL_STRING.finditer(command):
-            bypasses(m.group(1) if m.group(1) is not None else m.group(2), level + 1)
+            inner += bypasses(m.group(1) if m.group(1) is not None else m.group(2), level + 1)
         for body in bodies:
-            bypasses(body, level + 1, data=True)
+            inner += bypasses(body, level + 1, data=True)
     code = code_of(command, kind, depth)
     if OWNER_ACCEPT.search(command):
         block("the audit's owner accept and owner passphrase are the owner's, at a terminal; an agent never "
@@ -626,7 +646,7 @@ def bypasses(command, level=0, data=False):
             block(NO_VERIFY_MSG.format(verb))
         if re.search(r"\$\(|`", flags):
             block(f"`git {verb}` with options built at run time cannot be checked; write them out.")
-    return verbs
+    return verbs + inner
 
 
 def main():

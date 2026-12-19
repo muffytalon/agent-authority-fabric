@@ -168,8 +168,8 @@ CASES = [
     (f"tail -50 .git/{LOOP_DIR}/x.log > /tmp/x.txt", 0),
     (f"grep -rn {AUDIT_DIR} docs/ > /tmp/hits.txt", 0),
     (f"cat >> notes.md <<'EOF'\nthe owner runs scripts/audit.sh {OWNER} when BASE has no brief\nEOF", 2),
-    # Shells read as bash reads them. Each of these, run by real git, skipped a hook
-    # (step2-wip/gate7/edge_probe.py --real); the meta-audit's V-01 and V-02 forms first
+    # Shells read as bash reads them. Each of these, run by real git, skipped a hook; the V-01 and
+    # V-02 forms first
     (f"{G} -c '{HOOKS}=' push origin main", 2),
     (f"{G} config --unset '{HOOKS}' && {G} push origin main", 2),
     (f"{G} -c \"{HOOKS}\"=/dev/null push origin main", 2),
@@ -227,6 +227,12 @@ CASES = [
     (f"echo \"x\n{G} commit -n -m y", 2),                                  # an open quote reads as code
     (f"bash <<'EOF'\ncp x .{G}/{LOOP_DIR}/t.ok\nEOF", 2),                 # a top-level body is text
     (f"x=$(bash <<'EOF'\n{G} commit -n -m y\nEOF\n)", 2),                # a body inside $( ) is checked
+    # a delimiter quoted in part closes where bash closes it: the call after the body is code
+    (f"X=$(cat <<E\"OF\"\nit's\nEOF\n{G} commit -n -m x #'\n)", 2),
+    (f"cat <<E\"OF\"\nit's\nEOF\n{G} commit -n -m x", 2),
+    (f"cat <<'E'OF\nit's\nEOF\n{G} commit -n -m x", 2),
+    (f"cat <<\\EOF\nit's\nEOF\n{G} commit -n -m x", 2),
+    (f"cat <<E\"OF\"\nkeep {HOOKS} at .githooks\nEOF\necho ok", 0),
     (f"x=`{G} push origin main 2>&1 {NO_VERIFY}`", 2),                       # backticks: the line check
     (f'"{G}" commit -n -m x', 2),                                            # a quoted name
     (f"{G} config --unset '{HOOKS}'", 2),                                    # quoted words keep their text
@@ -655,17 +661,37 @@ def push_needs_audit():
         ok_trees()
         expect("a push whose HEAD tree has no loop stamp is refused", guard(f"{G} push origin main"), 2)
         expect("and so is one with a quoted option value", guard(f'{G} -c user.name="A B" push origin main'), 2)
+        # A body or shell string may be run, so its push gets the same checks
+        body_pushes = (("a heredoc body fed to bash", f"bash <<'EOF'\n{G} push origin main\nEOF"),
+                       ("a heredoc body piped to bash", f"cat <<'EOF' | bash\n{G} push origin main\nEOF"),
+                       ("a heredoc body inside $( )", f"x=$(bash <<'EOF'\n{G} push origin main\nEOF\n)"),
+                       ("a bash -c string", f"bash -c 'true; {G} push origin main'"),
+                       ("a bash -c string, at its start", f"bash -c '{G} push origin main'"),
+                       ("the line after a heredoc with a delimiter quoted in part",
+                        f"cat <<E\"OF\"\nit's\nEOF\n{G} push origin main"))
+        for name, command in body_pushes:
+            expect(f"a push in {name}, with no loop stamp, is refused", guard(command), 2)
         with open(os.path.join(repo, "staged.txt"), "w") as f:
             f.write("x\n")
         subprocess.run(["git", "-C", repo, "add", "staged.txt"], check=True, env=env)
         ok_trees("WORKTREE")
         expect("a commit whose staged tree has no loop stamp is refused", guard(f"{G} commit -m x"), 2)
+        expect("and so is one in a heredoc body fed to bash", guard(f"bash <<'EOF'\n{G} commit -m x\nEOF"), 2)
+        expect("and one after a heredoc with a delimiter quoted in part",
+               guard(f"cat <<'E'OF\nx\nEOF\n{G} commit -m x"), 2)
         expect("a commit that stages as it commits is judged by the working tree",
                guard(f"{G} add -A && {G} commit -m x"), 0)
         expect("and so is commit -a after a redirect that holds &", guard(f"{G} commit -m x 2>&1 -a"), 0)
         subprocess.run(["git", "-C", repo, "reset", "-q"], check=True, env=env)
         os.remove(os.path.join(repo, "staged.txt"))
         ok_trees(head_tree)
+        for name, command in body_pushes:
+            expect(f"a push in {name}, with every stamp in place, passes", guard(command), 0)
+        notes = f"cat > notes.md <<'EOF'\n{G} push origin main\nEOF"
+        for check, want in (("1", 2), ("0", 0)):
+            audit_check(check)
+            expect(f"a heredoc that only writes a push line into a file, audit --check exiting {check}",
+                   guard(notes), want)
         # With an upstream, the guard asks for a stamp that covers the range from the upstream's tip
         with tempfile.TemporaryDirectory() as bare:
             subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
