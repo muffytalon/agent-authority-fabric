@@ -2,7 +2,7 @@
 
 pep-sidecar forbids `unsafe` in its own code (`unsafe_code = "forbid"`), but that lint stops at the crate boundary. This record lists every dependency that uses `unsafe`, what that code does, and whether our build compiles it. It is a map for reviewers, not a soundness audit.
 
-- **As of:** 2026-11-27, nix's `signal` feature added for the clean stop (R1), which adds no crate; before that, 2026-11-03, `Cargo.lock` with p256 0.14.0 added (WEEK2_PLAN step 3). The first survey covered the 24 dependencies of `Cargo.lock` at commit `58a3f30` (2026-10-28). This update adds the 23 crates p256 brings in and the features it turns on in three existing ones.
+- **As of:** 2026-12-20, ecdsa 0.17.0 -> 0.17.1 in `Cargo.lock` only (0.17.0 was yanked; p256 0.14.0 takes `^0.17`), which adds no crate and still sets `unsafe_code = "forbid"` with no `unsafe` in its source; before that, 2026-11-27, nix's `signal` feature added for the clean stop (R1), which adds no crate; before that, 2026-11-03, `Cargo.lock` with p256 0.14.0 added (WEEK2_PLAN step 3). The first survey covered the 24 dependencies of `Cargo.lock` at commit `58a3f30` (2026-10-28). This update adds the 23 crates p256 brings in and the features it turns on in three existing ones.
 - **Build covered:** targets `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`, with every feature (`lenient-numbers` adds no dependencies). Both targets resolve the same 47 dependencies, with the same feature sets.
 - **Method:** read the sources in Cargo's registry cache, whose checksums Cargo verifies against `Cargo.lock`, skipping tests and benches. For each crate the record notes its crate-level `unsafe_code` attribute and which `unsafe` items the enabled features and the two targets actually compile.
 - **Keep it current:** redo this survey whenever a pin in `Cargo.toml` changes. `deny.toml` checks licences, sources and duplicate versions, but not `unsafe`.
@@ -36,7 +36,7 @@ These crates end up in the binary. File references are to each crate's published
 | Crate | Reached through | `unsafe` compiled in our build |
 |---|---|---|
 | p256 0.14.0 | `tokens` (step 6): ES256 for Episode Tokens, Call Proofs and DSSE | **None** in its source, although it sets no crate-level `unsafe_code` lint. |
-| ecdsa 0.17.0, rfc6979 0.6.0, hmac 0.13.0 | p256 (signing, RFC 6979 nonces) | **None.** Each sets `unsafe_code = "forbid"` in its `[lints.rust]`. |
+| ecdsa 0.17.1, rfc6979 0.6.0, hmac 0.13.0 | p256 (signing, RFC 6979 nonces) | **None.** Each sets `unsafe_code = "forbid"` in its `[lints.rust]`. |
 | signature 3.0.0, sec1 0.8.1, ff 0.14.0, primefield 0.14.0, wnaf 0.14.1, ctutils 0.4.8 | ecdsa, elliptic-curve, p256 | **None.** Each is `#![forbid(unsafe_code)]`; ctutils gives the reason "`unsafe` should go in `cmov`". |
 | group 0.14.0, primeorder 0.14.0, rand_core 0.10.1, cpubits 0.1.1 | elliptic-curve, p256, crypto-bigint | **None** in their sources, although none sets a crate-level `unsafe_code` lint. |
 | elliptic-curve 0.14.3 | p256, ecdsa | **Yes, a little.** `#![deny(unsafe_code)]` with four local allows, each an array cast to the inner type of a `repr(transparent)` newtype: `NonZeroScalar` (`src/scalar/nonzero.rs:73`, `83`) and `NonIdentity` (`src/point/non_identity.rs:63`, `73`). Each has a safety comment. |
