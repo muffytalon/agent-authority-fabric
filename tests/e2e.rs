@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use pep_sidecar::jcs::{self, JcsValue, ParseOptions};
 use pep_sidecar::stubs::oracle::{self, Expect, Finding, Layout};
-use pep_sidecar::stubs::tool::sha256_hex;
+use pep_sidecar::stubs::tool::{TOOL_ENDPOINT, VOID_METHOD, sha256_hex};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -809,6 +809,128 @@ fn a_restart_replays_spend_and_unresolved_payments() {
         })
         .count();
     assert_eq!(executed, 1);
+}
+
+/// Voids `key` at tool server a, as an operator with the provider's own credential would, and
+/// returns the key's status.
+fn void_at_the_provider(world: &World, key: &str) -> Option<String> {
+    let body = format!(
+        r#"{{"id":"1","jsonrpc":"2.0","method":"{VOID_METHOD}","params":{{"idempotency_key":"{key}"}}}}"#
+    );
+    let request = format!(
+        "POST {TOOL_ENDPOINT} HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer credential-a\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (_, reply) = raw_at(&world.path("tool-a/tool.sock"), request.as_bytes());
+    let reply = jcs::parse(reply.as_bytes()).unwrap();
+    text(&reply, "/result/structuredContent/status")
+}
+
+/// F-10: an unresolved payment ends only through the operator's `reconcile`, by the key and the
+/// amount `unresolved` lists, once its episode has ended; and each step outlives a restart.
+#[test]
+fn an_operator_reconciles_an_unresolved_payment_over_the_control_socket() {
+    const LOOKUP: &str = r#"{"invoice_id":"INV-4004"}"#;
+    const PAY: &str = r#"{"invoice_id":"INV-4004","amount":30000,"currency":"USD"}"#;
+    let reconcile = |world: &World, payment: &JcsValue, result: &str, evidence: &str| {
+        let reply = world.operator(&format!(
+            r#"{{"call":"reconcile","eid":"{}","rid":{},"idempotency_key":"{}","amount_minor":30000,"result":"{result}","evidence":"{evidence}"}}"#,
+            text(payment, "/eid").unwrap(),
+            payment.get("rid").and_then(JcsValue::as_i64).unwrap(),
+            text(payment, "/idempotency_key").unwrap(),
+        ));
+        text(&reply, "/error").unwrap_or_else(|| {
+            assert!(reply.get("result").is_some(), "{reply:?}");
+            "done".to_owned()
+        })
+    };
+    let listed = |world: &World, name: &str| -> Vec<JcsValue> {
+        let list = world.operator(r#"{"call":"unresolved"}"#);
+        list.pointer(name).unwrap().as_array().unwrap().to_vec()
+    };
+    // Pays INV-4004, whose provider answers `pending`, and returns the journal's reservation.
+    let pay = |world: &World| -> JcsValue {
+        let token = world.start_episode("pay");
+        world.call(1, "get_invoice", LOOKUP, &token);
+        let reply = world.call(2, "pay_invoice", PAY, &token);
+        assert!(unavailable(&reply), "{reply:?}");
+        let reserved = |line: &JcsValue| text(line, "/type").as_deref() == Some("reserve");
+        let mut journal = world.lines("state/journal.jsonl");
+        journal.retain(reserved);
+        journal.pop().unwrap()
+    };
+    let end = |world: &World, payment: &JcsValue| {
+        let eid = text(payment, "/eid").unwrap();
+        world.operator(&format!(r#"{{"call":"end_episode","eid":"{eid}"}}"#));
+    };
+
+    let mut world = World::new(10_000, None).start();
+    let first = pay(&world);
+    // While its episode is live, the intent's payments may still change.
+    assert_eq!(listed(&world, "/result/busy"), [JcsValue::string("pay")]);
+    assert!(listed(&world, "/result/payments").is_empty());
+    assert_eq!(
+        reconcile(&world, &first, "executed", "operator_word"),
+        "intent_busy"
+    );
+    end(&world, &first);
+    let payments = listed(&world, "/result/payments");
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    for member in ["/eid", "/entity", "/idempotency_key", "/currency"] {
+        assert_eq!(text(&payments[0], member), text(&first, member));
+    }
+    assert!(listed(&world, "/result/busy").is_empty());
+    // The operator's word alone never frees money.
+    assert_eq!(
+        reconcile(&world, &payments[0], "not_executed", "operator_word"),
+        "bad_request"
+    );
+    // A final negative for that key: the provider voids it.
+    let key = text(&payments[0], "/idempotency_key").unwrap();
+    assert_eq!(
+        void_at_the_provider(&world, &key).as_deref(),
+        Some("voided")
+    );
+    for _ in 0..2 {
+        let done = reconcile(&world, &payments[0], "not_executed", "provider_voided");
+        assert_eq!(done, "done");
+    }
+    // The restarted PEP has nothing unresolved, and pays the invoice again, under a new key.
+    let boot = world.start_pep();
+    assert!(
+        boot.iter()
+            .any(|line| line.contains(" 0 unresolved entities")),
+        "{boot:?}"
+    );
+    let second = pay(&world);
+    assert_ne!(
+        text(&second, "/idempotency_key"),
+        text(&first, "/idempotency_key")
+    );
+    end(&world, &second);
+    // The first turns out to have executed after all: corrected, and final across a restart.
+    let corrected = reconcile(&world, &first, "executed", "execution_record");
+    assert_eq!(corrected, "done");
+    assert_eq!(
+        reconcile(&world, &second, "executed", "execution_record"),
+        "done"
+    );
+    world.start_pep();
+    assert_eq!(
+        reconcile(&world, &first, "not_executed", "provider_declined"),
+        "already_executed"
+    );
+    let token = world.start_episode("pay");
+    world.call(1, "get_invoice", LOOKUP, &token);
+    assert!(denied(&world.call(2, "pay_invoice", PAY, &token)));
+    let journal = world.lines("state/journal.jsonl");
+    let results: Vec<_> = journal
+        .iter()
+        .filter(|line| text(line, "/type").as_deref() == Some("reconciled"))
+        .map(|line| text(line, "/result").unwrap())
+        .collect();
+    // The repeat wrote nothing.
+    assert_eq!(results, ["not_executed", "executed", "executed"]);
 }
 
 #[test]

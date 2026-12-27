@@ -40,13 +40,13 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 | F-03 to F-16 | Security invariants | CLAUDE.md §4; [invariants.md](invariants.md) |
 | G1 to G6 | Gate 1 criteria: containment attacks, rug pulls, replays, latency, supply chain, decisions | WEEK2_PLAN §0; [gate1.md](gate1.md) |
 | T | The drift detection window, 10 s | SPEC §4, L1 |
-| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2106-2166` |
+| `G_pin` … `G_stepup` | The nine guards, in order | `src/engine.rs:2203-2263` |
 
 ## Attack groups (WEEK2_PLAN §3)
 | Group | Is about |
 |---|---|
 | C-ENG | The engine's guards, end to end (19 attacks) |
-| C-OUT | Outcomes, settlement, restarts, the R1 hold (11) |
+| C-OUT | Outcomes, settlement, restarts, the R1 hold, `reconcile` (14) |
 | C-NET | The agent's network: no route, DNS, IPv6, raw sockets (8) |
 | C-PROC | ptrace, `/proc/<pep>/mem`, argv and env (3) |
 | C-EPI | Episode Token misuse |
@@ -61,9 +61,12 @@ The code and its comments cite these codes 422 times. Each row gives what the co
 ## Other terms
 | Term | Meaning |
 |---|---|
-| Point of forwarding | A payment's `forwarded` record being written (P1). Before it, a disconnect releases the payment; after it, only `settle` ends it |
+| Point of forwarding | A payment's `forwarded` record being written (P1). Before it, a disconnect releases the payment; after it, only `settle` ends it, or `reconcile` if it was left unresolved |
 | Witness | The lookup result or trusted input whose `Trusted` leaf funds a payment's amount (F-14) |
 | Ratchet | `context_conf`: the highest confidentiality the episode's context has seen; it never falls (F-09) |
 | Boot second | The broker's start second. Proofs with `iat` at or before it are refused (`src/tokens.rs:1327`) |
 | The hold | Episodes refused with `needs_resume` until the operator sends `resume` (R1 (c)) |
+| Unresolved | A payment whose outcome is unknown: `NeedsReconcile`. Its amount stays reserved, and its entity blocked in every intent |
+| `reconcile` | The operator's call that ends an unresolved payment as `executed` or `not_executed`, by its F-07 key (F-10) |
+| Final negative | A record that a key never executed and never can: the provider declined or voided it, or the broker rejected it before delivery. Only this supports `not_executed` |
 | Noise log | `decisions.jsonl.protocol`: records with no episode, and denials past an episode's quota |

@@ -34,7 +34,7 @@ One line each here; the evidence for each is in [footguns.md](footguns.md).
 | FG-6 | `pgrep -f PATTERN` inside a shell loop matches that loop's own command line. Wait on explicit PIDs. |
 | FG-7 | A bare substring check for secrets (such as `eyJ`) matches random base64url by chance. Match the credential's structure instead. |
 | FG-8 | `compose/latency.py` overwrites the G4 report every block; the history must be kept somewhere else (P-2). |
-| FG-9 | A journal hole (a NUL with data after it) is kept as `journal.jsonl.hole-N` and holds every start until `resume` (R-01, fixed). Never delete a `.hole-N` copy before the operator has checked it against the broker's log. |
+| FG-9 | A journal hole (a NUL with data after it) is kept as `journal.jsonl.hole-N` and holds every start until `resume` (R-01, fixed). Never delete a `.hole-N` copy before the operator has checked its payments against the provider's own records, by F-07 key, and its writes against the tools; the broker's log can lose lines in the same crash. |
 | FG-10 | CLAUDE.md uses CRLF line endings. Edit it with a CRLF-aware tool. |
 | FG-11 | Cargo trusts mtimes, and Docker's COPY preserves them, so a stale cached binary can ship. The Dockerfile touches the sources to prevent it. Never remove that. |
 | FG-12 | The e2e and RV5 worlds, and the D2 spike's run against the real PEP (`spikes/d2-transport/real_pep.py`), run every component as one uid and so set `"test_shared_uids": true`, which turns F-13's peer check off. Without that flag the PEP refuses such a config (R-03, fixed). Never set it anywhere else. |

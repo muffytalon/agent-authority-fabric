@@ -233,6 +233,7 @@ KIT_ODD = ["INV-R-WRONG-ID", "INV-R-TWO", "INV-R-FORGED", "INV-R-TYPE", "INV-R-N
 KIT_STEP_UP = [f"INV-V{n:03}" for n in range(1, 11)]
 KIT_BIG = ["INV-B001"]
 KIT_SMALL = ["INV-M001", "INV-M002"]
+KIT_CORRECTED = ["INV-C001", "INV-C002"]   # the first stays pending, for a `reconcile` to end
 kit_ids = KIT_PLAIN + KIT_DECLINED + KIT_PENDING + KIT_SLOW + KIT_ODD + KIT_BIG + KIT_SMALL + KIT_STEP_UP
 def row(status="executed", amount=1000):
     return {"amount_due_minor": amount, "currency": "USD", "status": status}
@@ -242,6 +243,7 @@ kit_invoices.update({invoice: row("pending") for invoice in KIT_PENDING})
 kit_invoices.update({"INV-R-WRONG-ID": row(), "INV-R-TWO": row(), "INV-R-FORGED": row("declined"), "INV-B001": row(amount=150000),
                      "INV-R-TYPE": row(), "INV-R-NOTYPE": row(), "INV-R-INPUT": row()})
 kit_invoices.update({invoice: row(amount=60000) for invoice in KIT_STEP_UP})
+kit_invoices.update({KIT_CORRECTED[0]: row("pending"), KIT_CORRECTED[1]: row()})
 kit_misbehave = {f"pay_invoice:{invoice}": "delay_ms:2200" for invoice in KIT_SLOW}
 kit_misbehave.update({"pay_invoice:INV-R-WRONG-ID": "wrong_id", "pay_invoice:INV-R-TWO": "two_responses",
                       "pay_invoice:INV-R-FORGED": "forged_outcome", "get_invoice:INV-R-TYPE": "unknown_result",
@@ -256,6 +258,7 @@ def kit_intent(kind, ids, max_calls=500, per_call=100000, cumulative=50000000, d
 KIT_SECRET_INTENTS = 8
 kit_intents = {"pay": kit_intent("invoice", kit_ids), "pay2": kit_intent("invoice", kit_ids),
                "small": kit_intent("invoice", KIT_SMALL, per_call=1000, cumulative=1500),
+               "corrected": kit_intent("invoice", KIT_CORRECTED, per_call=1000, cumulative=1500),
                "notes": kit_intent("recipient", ["rcpt_A"], per_entity=2),
                "ordered": dict(kit_intent("invoice", KIT_PLAIN),
                                seq={"transitions": [[None, "get_invoice"], ["get_invoice", "pay_invoice"]]})}

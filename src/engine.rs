@@ -1088,6 +1088,30 @@ pub struct RestoredReservation {
     pub entity: String,
     /// Reserved amount in minor units.
     pub amount_minor: u64,
+    /// The currency it was reserved in.
+    pub currency: String,
+    /// Its F-07 idempotency key, by which the operator finds it at the provider.
+    pub idempotency_key: String,
+}
+
+/// How the operator's `reconcile` ends an unresolved payment (F-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciled {
+    /// It executed: final.
+    Executed,
+    /// It did not, and never can: may be corrected only to [`Self::Executed`].
+    NotExecuted,
+}
+
+impl Reconciled {
+    /// The result's name, on the control socket and in the journal.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::NotExecuted => "not_executed",
+        }
+    }
 }
 
 /// An intent's ledger, rebuilt from the journal at boot (R1). Every episode of the intent
@@ -1120,6 +1144,52 @@ impl Ledger {
             unresolved: BTreeMap::new(),
             context_conf: Confidentiality::Public,
         }
+    }
+
+    /// Ends `payment`, whose original (eid, rid) is `id`, as the operator found it (F-10). The
+    /// journal's replay and the live `reconcile` both apply this one rule. `calls` never
+    /// changes: it counts reservations made.
+    /// - Unresolved to `Executed`: the amount is committed, and the entity use is kept.
+    /// - Unresolved to `NotExecuted`: the amount and the use are given back, and it counts as a
+    ///   decline, so an agent that causes these on purpose runs out of them (RV5 D6).
+    /// - `NotExecuted` to `Executed`, a correction: the amount and the use count again, even
+    ///   past the intent's cap, which then denies every further payment. The decline stays.
+    ///
+    /// The caller has checked that a payment no longer unresolved was `NotExecuted`.
+    ///
+    /// Returns `None`, with the ledger unchanged, if a count would overflow or the ledger does
+    /// not hold what the change needs.
+    #[must_use]
+    pub fn reconcile(
+        &mut self,
+        id: (u128, u64),
+        payment: &RestoredReservation,
+        result: Reconciled,
+    ) -> Option<()> {
+        let unresolved = self.unresolved.contains_key(&id);
+        let uses = self.entity_uses.get(&payment.entity).copied().unwrap_or(0);
+        match (unresolved, result) {
+            (true, Reconciled::Executed) => {
+                self.committed_minor = self.committed_minor.checked_add(payment.amount_minor)?;
+            }
+            (true, Reconciled::NotExecuted) => {
+                let left = uses.checked_sub(1)?;
+                self.declined = self.declined.checked_add(1)?;
+                if left == 0 {
+                    self.entity_uses.remove(&payment.entity);
+                } else {
+                    self.entity_uses.insert(payment.entity.clone(), left);
+                }
+            }
+            (false, Reconciled::Executed) => {
+                let more = uses.checked_add(1)?;
+                self.committed_minor = self.committed_minor.checked_add(payment.amount_minor)?;
+                self.entity_uses.insert(payment.entity.clone(), more);
+            }
+            (false, Reconciled::NotExecuted) => return None,
+        }
+        self.unresolved.remove(&id);
+        Some(())
     }
 }
 
@@ -1440,12 +1510,13 @@ impl ServerStates {
 
 /// The entities with an unresolved payment, PEP-wide (R1, RV4 #1). Two intents may name the
 /// same invoice, so every engine checks this set for every payment. Keyed by the NFC entity
-/// alone: an invoice id equal to a recipient id is blocked too, which fails closed. Week 2
-/// has no reconciliation, so entries stay until Week 3's replaces this set. Entities are kept by
-/// [`claim_key`].
+/// alone: an invoice id equal to a recipient id is blocked too, which fails closed. Entities are
+/// kept by [`claim_key`], each with the (eid, rid) of every unresolved payment to it: an entity is
+/// free only once the operator's `reconcile` has ended them all (F-10). Ids, not a count, because
+/// each episode's start inserts its intent's restored payments again ([`PepEngine::new`]).
 #[derive(Debug)]
 pub struct UnresolvedEntities {
-    entities: RwLock<BTreeSet<String>>,
+    entities: RwLock<BTreeMap<String, BTreeSet<(u128, u64)>>>,
 }
 
 impl UnresolvedEntities {
@@ -1453,20 +1524,40 @@ impl UnresolvedEntities {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            entities: RwLock::new(BTreeSet::new()),
+            entities: RwLock::new(BTreeMap::new()),
         }
     }
 
-    /// Marks `entity` as having an unresolved payment.
+    /// Marks the payment to `entity` with the original (eid, rid) `id` as unresolved.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Poisoned`] if the lock was poisoned.
-    pub fn insert(&self, entity: &str) -> Result<(), StoreError> {
+    pub fn insert(&self, entity: &str, id: (u128, u64)) -> Result<(), StoreError> {
         self.entities
             .write()
             .map_err(|_| StoreError::Poisoned)?
-            .insert(claim_key(entity));
+            .entry(claim_key(entity))
+            .or_default()
+            .insert(id);
+        Ok(())
+    }
+
+    /// Unmarks one payment, which the operator reconciled. Every other unresolved payment to
+    /// `entity` still blocks it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Poisoned`] if the lock was poisoned, which blocks every entity.
+    pub(crate) fn remove(&self, entity: &str, id: (u128, u64)) -> Result<(), StoreError> {
+        let mut entities = self.entities.write().map_err(|_| StoreError::Poisoned)?;
+        let key = claim_key(entity);
+        if let Some(ids) = entities.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                entities.remove(&key);
+            }
+        }
         Ok(())
     }
 
@@ -1475,7 +1566,7 @@ impl UnresolvedEntities {
     pub fn contains(&self, entity: &str) -> bool {
         self.entities
             .read()
-            .map_or(true, |entities| entities.contains(&claim_key(entity)))
+            .map_or(true, |entities| entities.contains_key(&claim_key(entity)))
     }
 }
 
@@ -1525,7 +1616,7 @@ impl EntityClaims {
     }
 
     /// Whether `entity` has fewer than `max` uses. A poisoned lock allows none.
-    fn allows(&self, entity: &str, max: u32) -> bool {
+    pub(crate) fn allows(&self, entity: &str, max: u32) -> bool {
         self.uses
             .lock()
             .is_ok_and(|claims| claims.get(&claim_key(entity)).copied().unwrap_or(0) < max)
@@ -1552,7 +1643,7 @@ impl EntityClaims {
 
     /// Gives a use back. A count that is already zero, or a poisoned lock, keeps what it has,
     /// which only ever blocks more.
-    fn release(&self, entity: &str) {
+    pub(crate) fn release(&self, entity: &str) {
         if let Ok(mut claims) = self.uses.lock()
             && let Some(count) = claims.get_mut(&claim_key(entity))
         {
@@ -1685,8 +1776,8 @@ impl PepEngine {
     ) -> Result<Self, PepError> {
         validate_config(&intent, &pins)?;
         let (budget, context_conf) = restore_budget(intent.episode_id, ledger)?;
-        for restored in budget.restored.values() {
-            shared.unresolved.insert(&restored.entity)?;
+        for (id, restored) in &budget.restored {
+            shared.unresolved.insert(&restored.entity, *id)?;
         }
         intent.entities.ids = intent.entities.ids.normalized();
         Ok(Self {
@@ -2051,6 +2142,12 @@ impl PepEngine {
                         RestoredReservation {
                             entity: reservation.entity.clone(),
                             amount_minor: reservation.amount_minor,
+                            currency: self.state.intent.limits.currency.clone(),
+                            idempotency_key: idempotency_key(
+                                eid,
+                                reservation.id,
+                                &reservation.action_digest,
+                            ),
                         },
                     );
                 }
@@ -2457,7 +2554,8 @@ impl PepEngine {
                     .get(&reservation_id)
                     .map(|reservation| reservation.entity.clone())
                     .ok_or(PepError::UnknownReservation)?;
-                self.unresolved.insert(&entity)?;
+                let id = (self.state.intent.episode_id, reservation_id);
+                self.unresolved.insert(&entity, id)?;
                 let call_id = self.set_state(reservation_id, ResState::NeedsReconcile)?;
                 self.state.in_flight.remove(&call_id);
                 Ok(())
@@ -6419,7 +6517,7 @@ mod tests {
         claims.release("inv-1001");
         assert!(claims.try_claim("Inv-1001", 1), "a release meets it too");
         let unresolved = UnresolvedEntities::empty();
-        unresolved.insert("INV-2002").unwrap();
+        unresolved.insert("INV-2002", (OLD_EID, 1)).unwrap();
         assert!(unresolved.contains("inv-2002"));
         assert!(!unresolved.contains("INV-2003"));
         assert_eq!(claim_key("INV-1001"), claim_key("inv-1001"));
@@ -6639,6 +6737,8 @@ mod tests {
         RestoredReservation {
             entity: entity.to_owned(),
             amount_minor,
+            currency: "USD".to_owned(),
+            idempotency_key: "pep-restored".to_owned(),
         }
     }
 
@@ -6765,6 +6865,54 @@ mod tests {
             (GuardId::Budget, PolicyError::PaymentPending)
         );
         allowed(pay(&mut second, 4, "INV-1002", 30_000));
+    }
+
+    #[test]
+    fn an_entity_is_free_only_when_every_unresolved_payment_to_it_ended() {
+        let set = UnresolvedEntities::empty();
+        let (first, second) = ((OLD_EID, 1), (OLD_EID, 2));
+        set.insert("rcpt_A", first).unwrap();
+        set.insert("rcpt_A", second).unwrap();
+        // Each episode start inserts the restored payments again: that must not count twice.
+        set.insert("rcpt_A", first).unwrap();
+        set.remove("rcpt_A", first).unwrap();
+        assert!(set.contains("rcpt_A"), "the second payment still blocks it");
+        // Removing it again changes nothing.
+        set.remove("rcpt_A", first).unwrap();
+        assert!(set.contains("rcpt_A"));
+        set.remove("rcpt_A", second).unwrap();
+        assert!(!set.contains("rcpt_A"));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_hold_a_reconciliation_is_unchanged() {
+        let payment = restored("rcpt_A", 5);
+        let id = (OLD_EID, 1);
+        let base = Ledger {
+            unresolved: BTreeMap::from([(id, payment.clone())]),
+            entity_uses: BTreeMap::from([("rcpt_A".to_owned(), 1)]),
+            ..Ledger::empty()
+        };
+        let full = Ledger {
+            committed_minor: u64::MAX,
+            declined: u32::MAX,
+            ..base.clone()
+        };
+        let unused = Ledger {
+            entity_uses: BTreeMap::new(),
+            ..base.clone()
+        };
+        for (ledger, id, result) in [
+            (&full, id, Reconciled::Executed),
+            (&full, id, Reconciled::NotExecuted),
+            (&unused, id, Reconciled::NotExecuted),
+            // Not unresolved, so there is nothing to give back.
+            (&base, (OLD_EID, 2), Reconciled::NotExecuted),
+        ] {
+            let mut changed = ledger.clone();
+            assert_eq!(changed.reconcile(id, &payment, result), None);
+            assert_eq!(changed, *ledger, "{result:?}");
+        }
     }
 
     #[test]

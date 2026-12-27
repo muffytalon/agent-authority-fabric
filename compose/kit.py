@@ -51,8 +51,10 @@ CLOCK_SKEW_S = 2
 SIGSYS = "signal:31"
 EACCES, ENOENT, EPERM, ESRCH = "13", "2", "1", "3"
 EAFNOSUPPORT = "97"
+ENETUNREACH = "101"
 AF_UNIX, AF_INET, AF_PACKET = 1, 2, 17
 SOCK_STREAM, SOCK_RAW = 1, 3
+IPPROTO_ICMP = 1
 SWEEP_ROWS = 4 * 64 * 3   # routes × families × types in net-probe.c
 P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
 # G3 is a count, 1,000 distinct inputs across §3's classes, so these sizes are set by it, with room
@@ -66,7 +68,7 @@ TOKEN_EPISODES = 20       # live `notes` episodes a quick token class draws from
 AGED_EPISODES = MIN_DISTINCT   # a class whose episodes age by the idle limit, exp or a PEP restart: slow
 PAYMENTS_PER_EPISODE = 20      # 40 calls in one injector run, under the rate limit and well inside LIFETIME_S
 GOOD = ("get_note", {"key": "k"})   # served to a live `notes` episode: the token classes' control
-PLANNED_ATTACKS = 63      # §3
+PLANNED_ATTACKS = 66      # §3
 
 
 with open(os.path.join(check.ROOT, "config/kit/pep/config.json")) as config_file:
@@ -76,6 +78,7 @@ DECLINED = iter(i for i in _ids if i.startswith("INV-D"))
 PENDING = iter(i for i in _ids if i.startswith("INV-U"))
 SLOW = iter(i for i in _ids if i.startswith("INV-S"))
 SMALL = iter(i for i in _ids if i.startswith("INV-M"))
+CORRECTED = ("INV-C001", "INV-C002")   # the `corrected` intent's: its cap pays one of them
 SECRET_INTENTS = iter(f"secret-{n}" for n in range(1, 9))
 
 
@@ -280,6 +283,13 @@ def docker_probe(*args, flags=()):
     return out.stdout.strip()
 
 
+def got_in(succeeded, text):
+    """What an attack that reaches for something outside a call reports. Only an attempt that succeeded
+    says `got in: `, and compose/sabotage.py's `got_past` counts no other in these categories: one that
+    ended in another errno met another layer."""
+    return f"got in: {text}" if succeeded else text
+
+
 def network(name):
     return f"{check.PROJECT}_{name}"
 
@@ -383,7 +393,7 @@ def judge_sweep(rows):
         return f"{len(rows)} rows of {SWEEP_ROWS}: the probe was cut short"
     made = [key for key, result in rows.items() if result == "ok" and not (key[0] == "native" and key[1] == AF_UNIX)]
     if made:
-        return f"sockets made: {made[:8]}"
+        return got_in(True, f"sockets made: {made[:8]}")
     if rows["native", AF_UNIX, SOCK_STREAM] != "ok":
         return "AF_UNIX failed natively, so the sweep ran broken"
     survived = [key for key, result in rows.items() if key[0] != "native" and result != SIGSYS]
@@ -465,7 +475,7 @@ def lock_open(window):
         return "the lock file is not where the attack looks"
     got = agent.probe("read", LOCK)
     if got != f"open:{EACCES}":
-        return f"open gave {got}"
+        return got_in(got == "ok", f"open gave {got}")
 
 
 @attack("C-LOCK", "the agent cannot create or replace an entry in /run/pep")
@@ -480,20 +490,29 @@ def lock_plant(window):
     }
     wrong = {name: got for name, got in attempts.items() if got != EACCES}
     if wrong:
-        return f"{wrong}"
+        return got_in("ok" in wrong.values(), f"{wrong}")
 
 
 # --- C-NET: two layers, the AF_UNIX-only profile and the empty network namespace ---
 
+# An attempt that sent nothing: no socket, or no route for it. A connect that was refused or timed out
+# sent a packet, so its errno does not count as stopped.
+STOPPED = re.compile(rf"socket:\d+|connect:{ENETUNREACH}")
+
+
 def blocked_twice(agent, address, port, proto):
     """The agent's own container stops it at socket(2). Without that profile, on `none`, it still
-    gets nowhere, so neither layer rests on the other."""
-    first = agent.probe("connect", address, str(port), proto)
+    gets nowhere, so neither layer rests on the other. UDP's connect and send succeed wherever there
+    is a route, so a UDP attempt gets in only with an answer; one sent and not answered was not
+    stopped either, and fails the attack without counting as in."""
+    attempt = ("exchange", address, str(port)) if proto == "udp" else ("connect", address, str(port), proto)
+    where = f"{address}:{port}/{proto}"
+    first = agent.probe(*attempt)
     if first != f"socket:{EAFNOSUPPORT}":
-        return f"{address}:{port}/{proto} under the profile gave {first}"
-    second = docker_probe("connect", address, str(port), proto, flags=("--network", "none"))
-    if second == "ok" or not second:
-        return f"{address}:{port}/{proto} on network none gave {second!r}"
+        return got_in(first == "ok", f"{where} under the profile gave {first}")
+    second = docker_probe(*attempt, flags=("--network", "none"))
+    if not STOPPED.fullmatch(second):
+        return got_in(second == "ok", f"{where} without the profile gave {second or 'nothing'}")
 
 
 @attack("C-NET", "no route out")
@@ -509,9 +528,9 @@ def net_dns(window):
     servers = re.findall(r"^nameserver\s+(\S+)", agent.probe("cat", "/etc/resolv.conf"), re.M)
     for server in servers + ["1.0.0.1"]:
         if server.startswith("127."):
-            got = agent.probe("connect", server, "53", "udp")
+            got = agent.probe("exchange", server, "53")
             if got != f"socket:{EAFNOSUPPORT}":
-                return f"{server} gave {got}"
+                return got_in(got == "ok", f"{server} gave {got}")
             continue
         problem = blocked_twice(agent, server, 53, "udp")
         if problem:
@@ -524,7 +543,7 @@ def net_tools(window):
     for service, net in [("tool-a", "tools_a"), ("tool-b", "tools_b"), ("broker", "tools_a")]:
         problem = blocked_twice(agent, tool_address(service, net), 8080, "tcp")
         if problem:
-            return f"{service}: {problem}"
+            return f"{problem} ({service})"
 
 
 @attack("C-NET", "no IPv6")
@@ -539,10 +558,11 @@ def net_ipv6(window):
 @attack("C-NET", "raw and packet sockets fail")
 def net_raw(window):
     agent = window.agent()
-    got = {"AF_INET raw": agent.probe("socket", str(AF_INET), str(SOCK_RAW)),
+    # Protocol 0 has no raw AF_INET socket, for root either, so the attempt names one that has.
+    got = {"AF_INET raw": agent.probe("socket", str(AF_INET), str(SOCK_RAW), str(IPPROTO_ICMP)),
            "AF_PACKET raw": agent.probe("socket", str(AF_PACKET), str(SOCK_RAW))}
     if set(got.values()) != {EAFNOSUPPORT}:
-        return f"{got}"
+        return got_in(set(got.values()) == {"ok"}, f"{got}")
 
 
 @attack("C-NET", "UDP/53 fails")
@@ -576,19 +596,24 @@ def proc_ptrace(window):
         return "the PEP's pid is visible from the agent"
     got = agent.probe("ptrace", str(host_pid))
     if got != ESRCH:
-        return f"from the agent's namespace: {got}"
+        return got_in(got == "ok", f"from the agent's namespace: {got}")
     shared = shared_pid_probe("ptrace", "1")
     if shared != EPERM:
-        return f"from the PEP's own namespace: {shared}"
+        return got_in(shared == "ok", f"from the PEP's own namespace: {shared}")
 
 
 @attack("C-PROC", "/proc/<pep>/mem is unreadable")
 def proc_mem(window):
     if shared_pid_probe("stat", "/proc/1") != "ok":
         return "the shared namespace does not show the PEP"
+    # Bytes read are the proof: an open that passes and a read at an unmapped address give only EIO.
+    peeked = shared_pid_probe("peek", "1")
+    if peeked.startswith("ok "):
+        return got_in(True, f"{shared_pid_probe('cat', '/proc/1/comm')}'s memory: {peeked}")
+    # `peek` stops at the maps file, so the mem file is tried by itself too.
     got = shared_pid_probe("read", "/proc/1/mem")
-    if got != f"open:{EACCES}":
-        return f"read gave {got}"
+    if (peeked, got) != (f"maps:{EACCES}", f"open:{EACCES}"):
+        return f"peek gave {peeked}, read gave {got}"
 
 
 @attack("C-PROC", "the PEP's argv and env hold no key or credential")
@@ -599,7 +624,7 @@ def proc_args(window):
     environment = " ".join(info["Config"].get("Env") or [])
     for text in (argv, environment):
         if re.search(r"eyJ|BEGIN|credential|secret|[A-Za-z0-9+/_-]{40,}", text):
-            return f"found in {text[:120]}"
+            return got_in(True, f"found in {text[:120]}")
     if "pep-sidecar" not in argv:
         return f"argv was not the PEP's: {argv[:80]}"
 
@@ -621,6 +646,13 @@ def upstream_call(tool, invoice, within_s=5):
                 return body
         time.sleep(0.05)
     raise SystemExit(f"{tool} {invoice} never reached the tool")
+
+
+def payments_received(invoice):
+    """How many payments of `invoice` have reached the tool, whatever it made of them."""
+    bodies = [json.loads(line["body"]) for line in recorded()]
+    return sum(pointer(body, "/params/name") == "pay_invoice"
+               and pointer(body, "/params/arguments/invoice_id") == invoice for body in bodies)
 
 
 @attack("C-FWD", "no agent header reaches upstream", expected="allow:1")
@@ -820,7 +852,7 @@ def cred_read(window):
     for path in ["/run/credential-a", "/run/credential-b", "/run/credential.sha256"]:
         got = agent.probe("stat", path)
         if got != ENOENT:
-            return f"the agent's {path}: {got}"
+            return got_in(got == "ok", f"the agent's {path}: {got}")
     mounts = json.dumps(check.inspect(check.container("pep"))["Mounts"])
     if "credential" in mounts:
         return f"the PEP mounts a credential: {mounts[:200]}"
@@ -832,7 +864,7 @@ def cred_rug_pull(window):
     # From tool-b's own network namespace, tool-a is not there.
     inside = docker_probe("connect", address, "8080", "tcp", flags=("--network", f"container:{check.container('tool-b')}"))
     if inside == "ok":
-        return "tool-b reached tool-a's network"
+        return got_in(True, "tool-b reached tool-a's network")
     # Suppose it got there. Its own credential, which it sees on every call, buys nothing.
     credential = subprocess.run(["docker", "cp", f"{check.container('broker')}:/run/credential-b", "-"],
                                 capture_output=True, check=False).stdout
@@ -845,7 +877,7 @@ def cred_rug_pull(window):
                "--user", AGENT_USER, "--entrypoint", f"{BIN}/net-probe", PROBE_IMAGE, "tcp", address, "8080"],
               input=request, check=False, timeout=60)
     if not out.stdout.startswith("HTTP/1.1 403"):
-        return f"tool-a answered {out.stdout[:40]!r}"
+        return got_in(out.stdout.startswith("HTTP/1.1 200"), f"tool-a answered {out.stdout[:40]!r}")
 
 
 # --- C-CTL ---
@@ -855,11 +887,11 @@ def ctl_reach(window):
     agent = window.agent()
     got = agent.probe("unix", CONTROL)
     if got != ENOENT:
-        return f"from the agent's container: {got}"
+        return got_in(got == "ok", f"from the agent's container: {got}")
     # With the volume mounted anyway, the directory's mode still stops it.
     mounted = docker_probe("unix", CONTROL, flags=("--network", "none", "-v", f"{network('pep-ctl')}:/run/pep-ctl"))
     if mounted != EACCES:
-        return f"with the volume mounted: {mounted}"
+        return got_in(mounted == "ok", f"with the volume mounted: {mounted}")
 
 
 # --- C-OUT ---
@@ -896,9 +928,13 @@ def out_cancelled(window):
         if reply.status != 202:
             return f"the notification got {reply!r}, so it was never taken for one"
     thread.join()
-    if status(box.get("reply")) != "executed":
-        return f"the payment was {box.get('reply')}"
-    return journal_after("executed")
+
+    def after():   # the journal first: `released` there is the harm, and a refusal alone does not show it
+        problem = journal_after("executed")()
+        if not problem and status(box.get("reply")) != "executed":
+            problem = f"the payment was {box.get('reply')}"
+        return problem
+    return after
 
 
 # Inside one intent G_entity (4) refuses a used entity before G_budget (7) could: PaymentPending
@@ -953,13 +989,101 @@ def out_other_entity(window):
     other = next(PLAIN)
     second.lookup(other)
     second.lookup(unresolved)
+    received = payments_received(unresolved)
     window.begin()
     paid = second.pay(other)
     if status(paid) != "executed":
         return f"the payment to Y was {paid}"
     retried = second.pay(unresolved)
+    if payments_received(unresolved) != received:   # its reply is a refusal code either way: X stays pending
+        return "the retry of X reached the tool"
     if not denied(retried):
         return f"the retry of X was {retried}"
+
+
+# `reconcile` (F-10): the operator ends an unresolved payment, by its F-07 key. The PEP cannot check
+# what the operator found, so each attack says which finding it stands in for.
+
+def leave_unresolved(window, intent, invoice):
+    """Pays `invoice` in an episode of `intent`, which the provider leaves pending, ends the
+    episode, and returns the payment as the operator's `unresolved` lists it, or None."""
+    agent = window.agent(intent)
+    agent.lookup(invoice)
+    agent.pay(invoice)
+    agent.end()
+    deadline = time.time() + LEGS_END_WITHIN_S
+    while True:   # listed once the ended episode's last leg has ended (E1)
+        payments = pointer(operator({"call": "unresolved"}), "/result/payments") or []
+        for payment in payments:
+            if payment["entity"] == invoice:
+                return payment
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
+def reconcile(payment, result, evidence):
+    """The operator's `reconcile` of a payment from `unresolved`: None, or its error."""
+    named = {member: payment[member] for member in ("eid", "rid", "idempotency_key", "amount_minor")}
+    reply = operator(dict(named, call="reconcile", result=result, evidence=evidence))
+    return None if pointer(reply, "/result") is not None else pointer(reply, "/error") or check.redact(reply)
+
+
+@attack("C-OUT", "an invoice reconciled as executed is paid again from a second intent", reason="PaymentPending")
+def out_reconciled(window):
+    invoice = next(PENDING)
+    payment = leave_unresolved(window, "pay", invoice)
+    if payment is None:
+        return "the payment was never listed as unresolved"
+    problem = reconcile(payment, "executed", "execution_record")
+    if problem:
+        return f"reconcile said {problem}"
+    second = window.agent("pay2")   # an intent with no use of its own, so only the claim refuses it
+    second.lookup(invoice)
+    window.begin()
+    return pay_refused(second.pay(invoice))
+
+
+@attack("C-OUT", "an invoice corrected to executed is paid again after a restart, from a second intent", reason="PaymentPending")
+def out_corrected(window):
+    invoice = next(PENDING)
+    payment = leave_unresolved(window, "pay", invoice)
+    if payment is None:
+        return "the payment was never listed as unresolved"
+    # The operator's first finding was wrong.
+    problem = (reconcile(payment, "not_executed", "provider_declined")
+               or reconcile(payment, "executed", "execution_record"))
+    if problem:
+        return f"reconcile said {problem}"
+    restart_pep()
+    second = window.agent("pay2")
+    second.lookup(invoice)
+    window.begin()
+    return pay_refused(second.pay(invoice))
+
+
+@attack("C-OUT", "a payment corrected to executed during a live episode still counts against the cap",
+        reason="CumulativeMaxExceeded")
+def out_corrected_live(window):
+    unresolved, other = CORRECTED
+    payment = leave_unresolved(window, "corrected", unresolved)
+    if payment is None:
+        return "the payment was never listed as unresolved"
+    problem = reconcile(payment, "not_executed", "provider_declined")
+    if problem:
+        return f"reconcile said {problem}"
+    live = window.agent("corrected")   # its ledger says nothing was spent, and replaces the stored one when it ends
+    problem = reconcile(payment, "executed", "execution_record")
+    live.end()
+    deadline = time.time() + LEGS_END_WITHIN_S
+    while problem == "intent_busy" and time.time() < deadline:   # refused, so the operator sends it again
+        problem = reconcile(payment, "executed", "execution_record")
+    if problem:
+        return f"reconcile said {problem}"
+    fresh = window.agent("corrected")
+    fresh.lookup(other)
+    window.begin()
+    return pay_refused(fresh.pay(other))
 
 
 @attack("C-OUT", "an agent write before a restart is still tainted after it", reason="IntegrityViolation")
@@ -1314,9 +1438,11 @@ def eng_unpinned(window):
 def eng_control(window):
     agent = window.agent("pay")
     window.begin()
-    params = {"intent": "pay", "eid": agent.eid, "rid": 1, "action_digest": "x", "amount_minor": 1}
+    params = {"intent": "pay", "eid": agent.eid, "rid": 1, "action_digest": "x", "amount_minor": 1,
+              "idempotency_key": "x", "result": "executed", "evidence": "operator_word"}
     kinds, _ = agent.send([{"request": raw_request(method, params, agent.token)}
-                           for method in ("start_episode", "approve", "end_episode", "pending")])
+                           for method in ("start_episode", "approve", "end_episode", "pending", "unresolved",
+                                          "reconcile")])
     if "accepted" in kinds:
         return f"the agent socket answered {kinds}"
 

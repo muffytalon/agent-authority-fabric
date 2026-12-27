@@ -4,6 +4,7 @@
 //! an exclusive lock on its lock file ([`crate::peercred::take_lock`]):
 //! - payment records: `reserve` when a reservation is made, `forwarded` at the point of
 //!   forwarding (P1), and `outcome` when it ends;
+//! - `reconciled`: the operator ended an unresolved payment ([`Ledger::reconcile`]);
 //! - `taint`: one call's F-08 entries, as one record ([`crate::engine::LabelStore::record_all`]);
 //! - `ratchet`: an intent's F-09 level, whenever it rises;
 //! - `quarantine`: a server quarantined under a lockfile digest (RV4 #5).
@@ -40,8 +41,8 @@ use std::thread::{self, JoinHandle};
 
 use crate::engine::{
     Confidentiality, ContentDigest, InMemoryLabelStore, Integrity, KeyPolicy, Label, LabelEntry,
-    LabelStore, Ledger, RestoredReservation, StoreError, StoreKey, TaintIndex, decode_ulid,
-    encode_ulid,
+    LabelStore, Ledger, Reconciled, RestoredReservation, StoreError, StoreKey, TaintIndex,
+    decode_ulid, encode_ulid,
 };
 use crate::jcs::{self, JcsObject, JcsString, JcsValue, ParseOptions};
 use crate::peercred::{PeerError, take_lock};
@@ -130,6 +131,63 @@ impl OutcomeKind {
             "unknown" => Some(Self::Unknown),
             "released" => Some(Self::Released),
             _ => None,
+        }
+    }
+}
+
+/// What the operator found when they reconciled an unresolved payment (F-10). The PEP cannot
+/// check it, so it journals what was claimed. Each kind supports exactly one result, and there is
+/// no kind for a missing record, a pending payment or no answer: such a payment stays unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// Some record says it executed, whatever the others say.
+    ExecutionRecord,
+    /// Only the operator's word. It supports `executed` alone, which never frees money.
+    OperatorWord,
+    /// The provider's record of its F-07 key is a decline.
+    ProviderDeclined,
+    /// The provider voided its F-07 key, so a late arrival is refused.
+    ProviderVoided,
+    /// The broker's last line for its F-07 key is `rejected`, so it was never delivered, and the
+    /// provider has no execution.
+    NeverDelivered,
+}
+
+impl Evidence {
+    const ALL: [Self; 5] = [
+        Self::ExecutionRecord,
+        Self::OperatorWord,
+        Self::ProviderDeclined,
+        Self::ProviderVoided,
+        Self::NeverDelivered,
+    ];
+
+    /// The evidence's name, on the control socket and in the journal.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ExecutionRecord => "execution_record",
+            Self::OperatorWord => "operator_word",
+            Self::ProviderDeclined => "provider_declined",
+            Self::ProviderVoided => "provider_voided",
+            Self::NeverDelivered => "never_delivered",
+        }
+    }
+
+    /// The evidence of that name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The one result it supports.
+    #[must_use]
+    pub const fn result(self) -> Reconciled {
+        match self {
+            Self::ExecutionRecord | Self::OperatorWord => Reconciled::Executed,
+            Self::ProviderDeclined | Self::ProviderVoided | Self::NeverDelivered => {
+                Reconciled::NotExecuted
+            }
         }
     }
 }
@@ -227,6 +285,16 @@ pub enum Record {
         rid: u64,
         /// How.
         result: OutcomeKind,
+    },
+    /// The operator ended an unresolved payment, or corrected one to `executed` (F-10). Fsynced
+    /// before it takes effect. Its line also names the evidence's result.
+    Reconciled {
+        /// The payment's original episode.
+        eid: u128,
+        /// The reservation.
+        rid: u64,
+        /// What the operator found.
+        evidence: Evidence,
     },
     /// One call's F-08 entries. Written before the call is forwarded, and fsynced right behind
     /// it ([`JournalHandle::write_ahead`]).
@@ -328,6 +396,13 @@ impl Record {
                 ("rid", int(*rid)?),
                 ("result", text(result.name())),
             ],
+            Self::Reconciled { eid, rid, evidence } => vec![
+                ("type", text("reconciled")),
+                ("eid", eid_text(*eid)),
+                ("rid", int(*rid)?),
+                ("result", text(evidence.result().name())),
+                ("evidence", text(evidence.name())),
+            ],
             Self::Taint {
                 writer,
                 label,
@@ -400,6 +475,12 @@ impl Record {
                 eid: record.eid("eid")?,
                 rid: record.u64("rid")?,
                 result: OutcomeKind::from_name(record.str("result")?)?,
+            },
+            // Re-encoding below checks that its `result` is the one the evidence supports.
+            "reconciled" => Self::Reconciled {
+                eid: record.eid("eid")?,
+                rid: record.u64("rid")?,
+                evidence: Evidence::from_name(record.str("evidence")?)?,
             },
             "taint" => Self::Taint {
                 writer: record.eid("writer")?,
@@ -530,19 +611,47 @@ pub struct Replay {
     pub ledgers: BTreeMap<String, Ledger>,
     /// Every entity with an unresolved payment, in any intent (RV4 #1).
     pub unresolved: BTreeSet<String>,
+    /// Every payment the operator reconciled, by its original (eid, rid), for repeats and
+    /// corrections.
+    pub settled: BTreeMap<(u128, u64), SettledPayment>,
     /// Every quarantine, as (`server_id`, `lockfile_digest`).
     pub quarantined: BTreeSet<(String, String)>,
     /// The taint records, in order.
     pub taint: Vec<(Vec<JournaledIndex>, LabelEntry)>,
 }
 
+/// A payment the operator reconciled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledPayment {
+    /// Its intent's config name.
+    pub intent: String,
+    /// The payment.
+    pub payment: RestoredReservation,
+    /// The latest result.
+    pub result: Reconciled,
+}
+
 /// One reservation's history.
 struct Payment {
     intent: String,
-    entity: String,
-    amount_minor: u64,
+    details: RestoredReservation,
     forwarded: bool,
     outcome: Option<OutcomeKind>,
+    /// What the operator's `reconcile` found, in order: at most `NotExecuted`, then `Executed`.
+    reconciled: Vec<Reconciled>,
+}
+
+impl Payment {
+    /// Whether a `reconcile` may record `result` next: on an unresolved payment, or to correct
+    /// `NotExecuted` to `Executed` (F-10).
+    fn may_reconcile(&self, result: Reconciled) -> bool {
+        self.forwarded
+            && matches!(self.outcome, None | Some(OutcomeKind::Unknown))
+            && matches!(
+                (self.reconciled.last(), result),
+                (None, _) | (Some(Reconciled::NotExecuted), Reconciled::Executed)
+            )
+    }
 }
 
 /// Rebuilds the state the journal records (R1):
@@ -550,7 +659,7 @@ struct Payment {
 /// - an `executed` outcome counts in committed spend and in its entity's uses;
 /// - a reservation forwarded with no outcome, or with `unknown`, is unresolved: restored by
 ///   its original (eid, rid), counted in reserved, calls and entity uses, and its entity is
-///   blocked PEP-wide;
+///   blocked PEP-wide, until a `reconciled` record ends it ([`Ledger::reconcile`]);
 /// - a reservation never forwarded, `refused` or `released` counts in calls only;
 /// - a `declined` one counts in calls and in the intent's declines;
 /// - an intent's ratchet is its highest level.
@@ -559,12 +668,15 @@ struct Payment {
 ///
 /// Returns [`JournalError::Inconsistent`] for a record that contradicts the ones before it:
 /// a repeated reservation, a forward or outcome with no reservation, a second forward or
-/// outcome, `released` after `forwarded`, or an upstream outcome with no `forwarded`.
+/// outcome, `released` after `forwarded`, an upstream outcome with no `forwarded`, a
+/// `reconciled` for a payment that is not unresolved, unless it corrects `not_executed` to
+/// `executed`, or an outcome after a `reconciled`.
 pub fn replay(records: &[Record]) -> Result<Replay, JournalError> {
     let mut payments: BTreeMap<(u128, u64), Payment> = BTreeMap::new();
     let mut state = Replay {
         ledgers: BTreeMap::new(),
         unresolved: BTreeSet::new(),
+        settled: BTreeMap::new(),
         quarantined: BTreeSet::new(),
         taint: Vec::new(),
     };
@@ -580,14 +692,21 @@ pub fn replay(records: &[Record]) -> Result<Replay, JournalError> {
                 rid,
                 entity,
                 amount_minor,
+                currency,
+                idempotency_key,
                 ..
             } => {
                 let payment = Payment {
                     intent: intent.clone(),
-                    entity: entity.clone(),
-                    amount_minor: *amount_minor,
+                    details: RestoredReservation {
+                        entity: entity.clone(),
+                        amount_minor: *amount_minor,
+                        currency: currency.clone(),
+                        idempotency_key: idempotency_key.clone(),
+                    },
                     forwarded: false,
                     outcome: None,
+                    reconciled: Vec::new(),
                 };
                 if payments.insert((*eid, *rid), payment).is_some() {
                     return Err(inconsistent());
@@ -603,10 +722,18 @@ pub fn replay(records: &[Record]) -> Result<Replay, JournalError> {
             Record::Outcome { eid, rid, result } => {
                 let payment = payments
                     .get_mut(&(*eid, *rid))
-                    .filter(|payment| payment.outcome.is_none())
+                    .filter(|payment| payment.outcome.is_none() && payment.reconciled.is_empty())
                     .filter(|payment| payment.forwarded != (*result == OutcomeKind::Released))
                     .ok_or_else(inconsistent)?;
                 payment.outcome = Some(*result);
+            }
+            Record::Reconciled { eid, rid, evidence } => {
+                let result = evidence.result();
+                let payment = payments
+                    .get_mut(&(*eid, *rid))
+                    .filter(|payment| payment.may_reconcile(result))
+                    .ok_or_else(inconsistent)?;
+                payment.reconciled.push(result);
             }
             Record::Taint {
                 writer,
@@ -638,14 +765,14 @@ pub fn replay(records: &[Record]) -> Result<Replay, JournalError> {
     let overflow = || JournalError::Inconsistent {
         line: records.len(),
     };
-    for ((eid, rid), payment) in payments {
+    for (id, payment) in payments {
         let ledger = ledger(&mut state.ledgers, &payment.intent);
         ledger.calls = ledger.calls.checked_add(1).ok_or_else(overflow)?;
         let unresolved = match payment.outcome {
             Some(OutcomeKind::Executed) => {
                 ledger.committed_minor = ledger
                     .committed_minor
-                    .checked_add(payment.amount_minor)
+                    .checked_add(payment.details.amount_minor)
                     .ok_or_else(overflow)?;
                 false
             }
@@ -660,18 +787,28 @@ pub fn replay(records: &[Record]) -> Result<Replay, JournalError> {
         };
         let uses = ledger
             .entity_uses
-            .entry(payment.entity.clone())
+            .entry(payment.details.entity.clone())
             .or_insert(0);
         *uses = uses.checked_add(1).ok_or_else(overflow)?;
         if unresolved {
-            state.unresolved.insert(payment.entity.clone());
-            ledger.unresolved.insert(
-                (eid, rid),
-                RestoredReservation {
-                    entity: payment.entity,
-                    amount_minor: payment.amount_minor,
-                },
-            );
+            ledger.unresolved.insert(id, payment.details.clone());
+            for result in &payment.reconciled {
+                ledger
+                    .reconcile(id, &payment.details, *result)
+                    .ok_or_else(overflow)?;
+            }
+            if let Some(result) = payment.reconciled.last() {
+                state.settled.insert(
+                    id,
+                    SettledPayment {
+                        intent: payment.intent,
+                        payment: payment.details,
+                        result: *result,
+                    },
+                );
+            } else {
+                state.unresolved.insert(payment.details.entity);
+            }
         }
     }
     Ok(state)
@@ -1091,8 +1228,8 @@ impl JournalHandle {
         self.send(records, false, false)
     }
 
-    /// Appends `records` and waits until they are fsynced: for `ratchet`, `quarantine`, `boot`
-    /// and `resumed`.
+    /// Appends `records` and waits until they are fsynced: for `ratchet`, `quarantine`, `boot`,
+    /// `resumed` and `reconciled`.
     ///
     /// # Errors
     ///
@@ -1650,6 +1787,130 @@ mod tests {
         );
     }
 
+    const fn reconciled(eid: u128, rid: u64, evidence: Evidence) -> Record {
+        Record::Reconciled { eid, rid, evidence }
+    }
+
+    #[test]
+    fn replay_applies_each_reconciliation() {
+        /// What was reconciled, committed, declined, the uses of INV-1, and the latest result.
+        type Case = (&'static [Evidence], u64, u32, Option<u32>, Reconciled);
+        let cases: [Case; 3] = [
+            (
+                &[Evidence::OperatorWord],
+                100,
+                0,
+                Some(1),
+                Reconciled::Executed,
+            ),
+            (
+                &[Evidence::ProviderVoided],
+                0,
+                1,
+                None,
+                Reconciled::NotExecuted,
+            ),
+            (
+                &[Evidence::NeverDelivered, Evidence::ExecutionRecord],
+                100,
+                1,
+                Some(1),
+                Reconciled::Executed,
+            ),
+        ];
+        for unknown in [false, true] {
+            for (found, committed, declined, uses, result) in cases {
+                let mut records = vec![reserve(EID, 1, "pay", "INV-1", 100), forwarded(EID, 1)];
+                if unknown {
+                    records.push(outcome(EID, 1, OutcomeKind::Unknown));
+                }
+                records.extend(found.iter().map(|&kind| reconciled(EID, 1, kind)));
+                let replay = replay(&records).unwrap();
+                let pay = ledger_of(&replay, "pay");
+                assert_eq!(
+                    (pay.committed_minor, pay.declined, pay.calls),
+                    (committed, declined, 1),
+                    "{found:?}"
+                );
+                assert_eq!(pay.entity_uses.get("INV-1").copied(), uses, "{found:?}");
+                assert!(pay.unresolved.is_empty() && replay.unresolved.is_empty());
+                let settled = &replay.settled[&(EID, 1)];
+                assert_eq!((settled.intent.as_str(), settled.result), ("pay", result));
+            }
+        }
+    }
+
+    #[test]
+    fn a_contradictory_reconciliation_stops_the_replay() {
+        let paid = [reserve(EID, 1, "pay", "INV-1", 100), forwarded(EID, 1)];
+        let cases: [&[Record]; 9] = [
+            // No such payment; one never forwarded; ones the broker settled.
+            &[reconciled(EID, 2, Evidence::OperatorWord)],
+            &[
+                reserve(EID, 2, "pay", "INV-2", 1),
+                reconciled(EID, 2, Evidence::OperatorWord),
+            ],
+            &[
+                outcome(EID, 1, OutcomeKind::Executed),
+                reconciled(EID, 1, Evidence::ProviderVoided),
+            ],
+            &[
+                outcome(EID, 1, OutcomeKind::Declined),
+                reconciled(EID, 1, Evidence::ExecutionRecord),
+            ],
+            &[
+                outcome(EID, 1, OutcomeKind::Refused),
+                reconciled(EID, 1, Evidence::ExecutionRecord),
+            ],
+            // `executed` is final, and a repeat is never journaled.
+            &[
+                reconciled(EID, 1, Evidence::OperatorWord),
+                reconciled(EID, 1, Evidence::ProviderVoided),
+            ],
+            &[
+                reconciled(EID, 1, Evidence::OperatorWord),
+                reconciled(EID, 1, Evidence::ExecutionRecord),
+            ],
+            &[
+                reconciled(EID, 1, Evidence::ProviderVoided),
+                reconciled(EID, 1, Evidence::ProviderDeclined),
+            ],
+            // An outcome after the operator ended it.
+            &[
+                reconciled(EID, 1, Evidence::ProviderVoided),
+                outcome(EID, 1, OutcomeKind::Executed),
+            ],
+        ];
+        for more in cases {
+            let records = [&paid[..], more].concat();
+            let line = records.len();
+            assert!(
+                matches!(replay(&records), Err(JournalError::Inconsistent { line: at }) if at == line),
+                "{more:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reconciled_line_carries_the_result_its_evidence_supports() {
+        for evidence in Evidence::ALL {
+            let record = reconciled(EID, 1, evidence);
+            let line = record.to_line().unwrap();
+            assert_eq!(Record::parse(line.trim_ascii_end()), Some(record));
+        }
+        let line = |evidence: &str, result: &str| {
+            format!(
+                r#"{{"eid":"{}","evidence":"{evidence}","result":"{result}","rid":1,"type":"reconciled"}}"#,
+                encode_ulid(EID)
+            )
+        };
+        assert!(Record::parse(line("operator_word", "executed").as_bytes()).is_some());
+        // The operator's word never frees money, and there is no evidence of absence.
+        assert!(Record::parse(line("operator_word", "not_executed").as_bytes()).is_none());
+        assert!(Record::parse(line("provider_voided", "executed").as_bytes()).is_none());
+        assert!(Record::parse(line("no_record", "not_executed").as_bytes()).is_none());
+    }
+
     #[test]
     fn replay_rebuilds_each_ledger() {
         let records = vec![
@@ -1703,7 +1964,9 @@ mod tests {
                 (EID, 5),
                 RestoredReservation {
                     entity: "INV-5".to_owned(),
-                    amount_minor: 500
+                    amount_minor: 500,
+                    currency: "USD".to_owned(),
+                    idempotency_key: "pep-key".to_owned(),
                 }
             )])
         );

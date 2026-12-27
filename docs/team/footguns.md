@@ -18,7 +18,7 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 - **What to do.** Wait 1.1 s after the broker starts before sending real traffic. Nine call sites do this today (R-15 asks for one helper).
 
 ## FG-4: drift polls and broker downtime
-- **What happens.** Each server is polled every `drift_poll_ms` (5,000 by default), ±20% (`src/main.rs:628-644`). A poll that fails suspends the server until the next poll that succeeds (`src/main.rs:692`). Calls to a suspended server are denied (`src/engine.rs:1756`).
+- **What happens.** Each server is polled every `drift_poll_ms` (5,000 by default), ±20% (`src/main.rs:626-640`). A poll that fails suspends the server until the next poll that succeeds (`src/main.rs:608`). Calls to a suspended server are denied (`src/engine.rs:1857`).
 - **How it showed.** The G3 boot-second probe failed in CI on 2026-11-22 and 2026-11-29: a poll fell inside the broker's restart window (`9467f16`).
 - **What to do.** Restart the broker right after a poll of the server you need (`compose/kit.py` `next_poll`).
 
@@ -40,7 +40,7 @@ Each footgun has an ID from [MEMORY.md](MEMORY.md), what happens, how it showed 
 
 ## FG-9: journal holes
 - **What happens.** Before the R-01 fix, boot truncated at the first NUL, erasing the records after a hole (proven by probe A). Now boot copies a journal with a hole to `journal.jsonl.hole-N`, fsynced, and leaves the unsynced marker, so no episode starts until `resume`. Only the records before the hole replay.
-- **What to do.** Read the `.hole-N` copy and check it against the broker's log before you send `resume`. Never delete a copy, and never hand-edit the journal.
+- **What to do.** Read the `.hole-N` copy and check its payments against the provider's own records, by F-07 key, and its writes against the tools, before you send `resume`. The broker's log is never fsynced, so the same crash can lose its last lines: a line missing there proves nothing. End each payment found unresolved with `reconcile` (`src/control.rs`). Never delete a copy, and never hand-edit the journal.
 
 ## FG-10: CLAUDE.md is CRLF
 - **What to do.** Edit it with Python using `newline=""`, or another CRLF-aware tool. A plain `sed` or heredoc rewrite mixes line endings.

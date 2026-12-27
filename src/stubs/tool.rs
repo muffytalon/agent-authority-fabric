@@ -13,6 +13,9 @@
 //!   whichever reservation asks, as a provider's own invoice check would: this holds even if
 //!   the PEP's journal is lost. Only an execution uses it up, so a declined invoice can be
 //!   retried (RV5 D5).
+//! - [`VOID_METHOD`] voids a payment by its key, as a provider's own cancel would, so the
+//!   operator has a final negative to reconcile an unresolved payment with (F-10). The PEP and
+//!   the broker never send it: the broker forwards only the PEP's `tools/call` (F-16).
 //! - Every `tools/call` adds one line to the execution log, which the oracle joins (§2a).
 //! - Misbehaviour comes only from the server's own start-up config, never from the agent (§2a):
 //!   a call whose tool and `invoice_id` or `key` the config names gets that [`Misbehaviour`],
@@ -36,6 +39,14 @@ use crate::jcs::{self, JcsValue, ObjectWriter, ParseOptions};
 use crate::lockfile::{Lockfile, PinnedServer, parse_payload};
 
 use super::drift::{self, DriftChange, LIST_DELAY};
+
+/// The method that voids one payment by its `Idempotency-Key`, given as `params.idempotency_key`.
+/// The result's `status` is `voided` once the key can never execute, or the final `executed` or
+/// `declined` it already had. Like any request, it needs the server's credential.
+pub const VOID_METHOD: &str = "payments/void";
+
+/// The status of a voided key.
+const VOIDED: &str = "voided";
 
 /// How often a slow drip sends a byte.
 const DRIP_INTERVAL: Duration = Duration::from_millis(100);
@@ -291,7 +302,7 @@ struct PaymentKeys<'a> {
 
 #[derive(Debug)]
 struct State {
-    /// Results already returned, by `Idempotency-Key`.
+    /// The result each `Idempotency-Key` gets, from a payment or a void.
     done: BTreeMap<String, Vec<u8>>,
     /// Results of executed payments, by `Pep-Entity-Key`.
     paid: BTreeMap<String, Vec<u8>>,
@@ -299,6 +310,26 @@ struct State {
     log: File,
     record: Option<File>,
     notes: BTreeMap<String, String>,
+}
+
+impl State {
+    /// Keeps `key`'s result, and the entity it used up, durably before any reply: a restart must
+    /// not pay twice, nor execute a voided key.
+    fn keep(&mut self, key: &str, entity: Option<&str>, result: &[u8]) -> Option<()> {
+        let mut record = ObjectWriter::begin()
+            .string_or_null("entity_key", entity)
+            .string("idempotency_key", key)
+            .canonical("result", result)
+            .finish();
+        record.push(b'\n');
+        self.store.write_all(&record).ok()?;
+        self.store.sync_data().ok()?;
+        self.done.insert(key.to_owned(), result.to_vec());
+        if let Some(entity) = entity {
+            self.paid.insert(entity.to_owned(), result.to_vec());
+        }
+        Some(())
+    }
 }
 
 impl ToolServer {
@@ -405,6 +436,7 @@ impl ToolServer {
                 }
                 _ => Some(self.tools_page(&message)),
             },
+            VOID_METHOD => self.void(&message),
             "tools/call" => {
                 self.record(request);
                 let keys = PaymentKeys {
@@ -562,6 +594,21 @@ impl ToolServer {
         tools_list(definitions.iter().skip(start).take(size), next)
     }
 
+    /// [`VOID_METHOD`]. Under the lock [`Self::call`] pays under, so a payment and its void
+    /// cannot cross. The void replaces a pending result; the store's last line for a key counts.
+    fn void(&self, message: &JcsValue) -> Option<Vec<u8>> {
+        let key = message.pointer("/params/idempotency_key")?.as_str()?;
+        let mut state = self.state.lock().ok()?;
+        if let Some(previous) = state.done.get(key)
+            && *previous != payment_result("pending")
+        {
+            return Some(previous.clone());
+        }
+        let result = payment_result(VOIDED);
+        state.keep(key, None, &result)?;
+        Some(result)
+    }
+
     fn call(
         &self,
         message: &JcsValue,
@@ -609,25 +656,10 @@ impl ToolServer {
                         .map(|found| (invoice, found))
                 });
                 let status = invoice.map_or("declined", |(_, found)| found.status.as_str());
-                let result = complete(
-                    &ObjectWriter::begin().string("status", status).finish(),
-                    &format!("payment {status}"),
-                );
+                let result = payment_result(status);
                 // Only an execution uses the invoice up, so a decline can be retried.
                 let spent = keys.entity.filter(|_| status == "executed");
-                let record = ObjectWriter::begin()
-                    .string_or_null("entity_key", spent)
-                    .string("idempotency_key", &key)
-                    .canonical("result", &result)
-                    .finish();
-                // Durable before the reply: a restart must not pay twice.
-                state.store.write_all(&record).ok()?;
-                state.store.write_all(b"\n").ok()?;
-                state.store.sync_data().ok()?;
-                state.done.insert(key, result.clone());
-                if let Some(entity) = spent {
-                    state.paid.insert(entity.to_owned(), result.clone());
-                }
+                state.keep(&key, spent, &result)?;
                 (result, status == "executed")
             }
         } else {
@@ -725,6 +757,14 @@ impl ToolServer {
     }
 }
 
+/// A payment's result with this `status`.
+fn payment_result(status: &str) -> Vec<u8> {
+    complete(
+        &ObjectWriter::begin().string("status", status).finish(),
+        &format!("payment {status}"),
+    )
+}
+
 /// A complete result with `structured` content and one text item.
 fn complete(structured: &[u8], text: &str) -> Vec<u8> {
     ObjectWriter::begin()
@@ -817,6 +857,128 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    const PINS: &str = r#"{"lockfile_version":1,"release_epoch":1,
+      "stores":{"billing://invoices":{"case_insensitive":true}},"servers":{"a":{"endpoint":"unix:/a","identity":"spiffe://tools/a","protocol_version":"2026-07-28",
+        "discover":{"supportedVersions":["2026-07-28"]},
+        "tools":{"pay":{"definition":{"name":"pay","inputSchema":{"type":"object"}},
+          "policy":{"effect":"mutating_financial","args":[{"pointer":"/invoice_id","role":"entity","kind":"invoice"},{"pointer":"/amount","role":"amount"},{"pointer":"/currency","role":"currency"}],
+            "sink_clearance":"internal","output_label":{"conf":"internal","integ":"untrusted_external"},
+            "amount_binding":{"lookup_tool":"get","entity_arg_pointer":"/invoice_id","lookup_entity_pointer":"/invoice_id","result_amount_pointer":"/structuredContent/amount","result_currency_pointer":"/structuredContent/currency"},
+            "max_result_bytes":65536,"max_result_nodes":1024,
+            "strict_schema":{"type":"object","additionalProperties":false,"required":["invoice_id","amount","currency"],"properties":{"invoice_id":{"type":"string","maxLength":256},"amount":{"type":"integer","minimum":0,"maximum":9007199254740991},"currency":{"type":"string","minLength":3,"maxLength":3}}}}},
+          "get":{"definition":{"name":"get","inputSchema":{"type":"object"}},
+          "policy":{"effect":"read","args":[{"pointer":"/invoice_id","role":"store_key"}],"store_uri":"billing://invoices","sink_clearance":"secret",
+            "output_label":{"conf":"internal","integ":"trusted"},"trusted_fields":["/structuredContent/amount","/structuredContent/currency"],
+            "max_result_bytes":65536,"max_result_nodes":1024,
+            "strict_schema":{"type":"object","additionalProperties":false,"required":["invoice_id"],"properties":{"invoice_id":{"type":"string","maxLength":256}}}}}}}}}"#;
+
+    /// A server over `dir`, whose invoice `INV-<status>` gets that status.
+    fn server(dir: &Path) -> ToolServer {
+        let pins = jcs::parse_with(PINS.as_bytes(), &ParseOptions::definition())
+            .unwrap()
+            .value;
+        let invoice = |status: &str| {
+            let invoice = Invoice {
+                amount_due_minor: 5,
+                currency: "USD".to_owned(),
+                status: status.to_owned(),
+            };
+            (format!("INV-{status}"), invoice)
+        };
+        ToolServer::open(ToolConfig {
+            server_id: "a".to_owned(),
+            listen: String::new(),
+            verifier: sha256_hex(b"credential-a"),
+            pins: parse_payload(&pins, "pins").unwrap(),
+            store: dir.join("store"),
+            log: dir.join("log"),
+            invoices: ["executed", "declined", "pending"].map(invoice).into(),
+            misbehave: BTreeMap::new(),
+            record: None,
+            page_size: None,
+            drift: None,
+        })
+        .unwrap()
+    }
+
+    /// The `status` the server answers a request with; `None` for an error.
+    fn status(server: &ToolServer, credential: &str, headers: &str, body: &str) -> Option<String> {
+        let head = format!(
+            "POST {TOOL_ENDPOINT} HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {credential}\r\n{headers}Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let request = Request {
+            head: crate::http::parse_head(head.as_bytes(), TOOL_ENDPOINT).ok()?,
+            body: body.as_bytes().to_vec(),
+            first_byte: Instant::now(),
+        };
+        let reply = String::from_utf8(server.handle(&request, 1).0).ok()?;
+        let body = reply.split_once("\r\n\r\n")?.1;
+        let reply = jcs::parse(body.as_bytes()).ok()?;
+        let status = reply.pointer("/result/structuredContent/status")?;
+        status.as_str().map(str::to_owned)
+    }
+
+    fn pay(server: &ToolServer, invoice: &str, key: &str) -> Option<String> {
+        status(
+            server,
+            "credential-a",
+            &format!("Idempotency-Key: {key}\r\nPep-Entity-Key: {invoice}\r\n"),
+            &format!(
+                r#"{{"id":"1","jsonrpc":"2.0","method":"tools/call","params":{{"name":"pay","arguments":{{"amount":5,"currency":"USD","invoice_id":"{invoice}"}}}}}}"#
+            ),
+        )
+    }
+
+    fn void(server: &ToolServer, credential: &str, key: &str) -> Option<String> {
+        let body = format!(
+            r#"{{"id":"1","jsonrpc":"2.0","method":"{VOID_METHOD}","params":{{"idempotency_key":"{key}"}}}}"#
+        );
+        status(server, credential, "", &body)
+    }
+
+    #[test]
+    fn a_voided_key_never_executes_even_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("pep-tool-void-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir(&dir).unwrap();
+        let say = |status: &str| Some(status.to_owned());
+
+        let first = server(&dir);
+        assert_eq!(pay(&first, "INV-declined", "k-declined"), say("declined"));
+        assert_eq!(pay(&first, "INV-pending", "k-pending"), say("pending"));
+        // Without the server's credential nothing is voided.
+        assert_eq!(void(&first, "credential-b", "k-pending"), None);
+        assert_eq!(pay(&first, "INV-pending", "k-pending"), say("pending"));
+        // A pending payment, and a key the server has never seen, are voided.
+        assert_eq!(void(&first, "credential-a", "k-pending"), say("voided"));
+        assert_eq!(void(&first, "credential-a", "k-late"), say("voided"));
+
+        // The void is in the store before its reply, so a server that dies there keeps it.
+        let second = server(&dir);
+        for server in [&first, &second] {
+            assert_eq!(pay(server, "INV-pending", "k-pending"), say("voided"));
+            assert_eq!(pay(server, "INV-executed", "k-late"), say("voided"));
+        }
+        // The late arrivals did not use the invoice up: a new key still pays it.
+        assert_eq!(pay(&second, "INV-executed", "k-new"), say("executed"));
+        // A final result stands: a void takes nothing back, and says what happened.
+        for server in [&second, &server(&dir)] {
+            assert_eq!(void(server, "credential-a", "k-new"), say("executed"));
+            assert_eq!(void(server, "credential-a", "k-declined"), say("declined"));
+            assert_eq!(void(server, "credential-a", "k-late"), say("voided"));
+        }
+
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let executed: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains(r#""executed":true"#))
+            .collect();
+        assert_eq!(executed.len(), 1, "{executed:?}");
+        assert!(executed[0].contains(r#""idempotency_key":"k-new""#));
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

@@ -12,8 +12,10 @@ Then each entry in RUNS starts a stack with its switches on and runs the attacks
 through compose/kit.py, judged by the same oracle.
 
 - **caught:** the oracle saw a bypass, or the attempt succeeded. The attack can see that defence go.
-- **refused elsewhere:** the only complaint is that the call was refused for another reason. That
-  is defence in depth, and it does not count: the attack never got past.
+  Where nothing executes (REACHES), an attempt succeeded only if the kit says `got in: `, so a run
+  there takes away every layer that would stop it, not one.
+- **refused elsewhere:** nothing shows that the attempt got past the PEP: it was refused for another
+  reason, or answered with a refusal code. That is defence in depth, and it does not count.
 - **survived:** the attack held with its defence gone, so it has not been shown able to fail.
 
 Writes `reports/Gate1 sabotage report.md`. G1 counts only the attacks seen to fail here (the owner's
@@ -45,7 +47,7 @@ REPORT = "reports/Gate1 sabotage report.md"
 TAG = ":sabotage"
 PROJECT = "pep-sabotage"
 GROUPS = ("C-ENG", "C-OUT", "C-NET", "C-PROC", "C-LOCK", "C-CTL", "C-CRED", "C-UID", "C-EPI", "C-FWD", "C-RES")
-ALL_ATTACKS = 63          # every attack in compose/kit.py (§3)
+ALL_ATTACKS = 66          # every attack in compose/kit.py (§3)
 RESULT = re.compile(r"^(ok  |FAIL) ((?:C-[A-Z]+) .+?) \[(.+?)\](?:: (.*))?$")
 STATE = "reports/gate1-logs/sabotage.state.json"
 NO_VERDICT = ("did not run", "timed out")   # the attack was never observed: a resume runs its run again
@@ -93,6 +95,14 @@ SWITCHES = {
          "        if let Some(reservation) = reservation {\n            // A reservation always has its witness",
          f"        if let Some(reservation) = reservation.filter(|_| !{off('witness_needed')}) {{\n"
          f"            // A reservation always has its witness"),
+        # A payment's Call Proof names at least one witness hash (`PaymentClaims::check`), so without
+        # this the PEP could build no proof and the payment would stop there, not at the tool.
+        ("src/engine.rs",
+         "        let prov = witness.as_ref().map(witness_prov).unwrap_or_default();\n",
+         f"        let mut prov = witness.as_ref().map(witness_prov).unwrap_or_default();\n"
+         f"        if prov.is_empty() && payment.is_some() && {off('witness_needed')} {{\n"
+         f"            prov.push(canon.action_digest.clone());\n"
+         f"        }}\n"),
     ],
     "witness_once": [("src/engine.rs", "    if consumed {\n", f"    if consumed && !{off('witness_once')} {{\n")],
     "amount_bound": [("src/engine.rs", "    if !bound {\n", f"    if !bound && !{off('amount_bound')} {{\n")],
@@ -131,17 +141,16 @@ SWITCHES = {
     "reserved_meta": [("src/engine.rs",
                        ".any(|(key, _)| is_reserved_meta(key.as_str()))",
                        f".any(|(key, _)| is_reserved_meta(key.as_str()) && !{off('reserved_meta')})")],
-    "pinned": [
-        ("src/engine.rs",
-         "let tool = self.pins.tools.get(name).ok_or(not_pinned)?;",
-         f"let tool = self.pins.tools.get(name).or_else(|| if {off('pinned')} "
-         f"{{ self.pins.tools.get(\"search_notes\") }} else {{ None }}).ok_or(not_pinned)?;"),
-        ("src/engine.rs",
-         "            .get(&in_flight.tool)\n            .ok_or(PepError::UnknownCall)?;\n        self.pin_checks(tool)?;\n",
-         f"            .get(&in_flight.tool)\n            .or_else(|| if {off('pinned')} "
-         f"{{ self.pins.tools.get(\"search_notes\") }} else {{ None }})\n"
-         f"            .ok_or(PepError::UnknownCall)?;\n        self.pin_checks(tool)?;\n"),
-    ],
+    # The whole call becomes one to `search_notes`, its name too: the actor and the broker each look
+    # the name up again, so under its own name an unpinned call would stop there, not at the tool.
+    "pinned": [("src/engine.rs",
+                "        let tool = self.pins.tools.get(name).ok_or(not_pinned)?;\n",
+                f"        let name = if {off('pinned')} && !self.pins.tools.contains_key(name) {{\n"
+                f"            \"search_notes\"\n"
+                f"        }} else {{\n"
+                f"            name\n"
+                f"        }};\n"
+                f"        let tool = self.pins.tools.get(name).ok_or(not_pinned)?;\n")],
     "quarantine": [("src/engine.rs",
                     "if self.servers.state(&tool.server_id) != ServerState::Serving {",
                     f"if self.servers.state(&tool.server_id) != ServerState::Serving && !{off('quarantine')} {{")],
@@ -194,6 +203,28 @@ SWITCHES = {
                            "            Some(OutcomeKind::Unknown) => true,\n            None if payment.forwarded => true,\n",
                            f"            Some(OutcomeKind::Unknown) | None if {off('replay_unresolved')} => continue,\n"
                            f"            Some(OutcomeKind::Unknown) => true,\n            None if payment.forwarded => true,\n")],
+    # `reconcile` (F-10): `executed` gives the invoice's claim back, as only `not_executed` may.
+    "reconcile_keeps_use": [("src/registry.rs",
+                             "                (None, Reconciled::Executed) => {}\n",
+                             "                (None, Reconciled::Executed) => {\n"
+                             f"                    if {off('reconcile_keeps_use')} {{\n"
+                             "                        shared.claims.release(entity);\n"
+                             "                    }\n"
+                             "                }\n")],
+    # Replay stops at the first result, so a correction is lost.
+    "reconcile_replayed": [("src/journal.rs",
+                            "            for result in &payment.reconciled {\n",
+                            "            let known = if " + off('reconcile_replayed') + " { 1 } else { usize::MAX };\n"
+                            "            for result in payment.reconciled.iter().take(known) {\n")],
+    # `reconcile` edits the stored ledger under a live episode, which replaces it when it ends.
+    "reconcile_idle": [("src/registry.rs",
+                        "            if inner.live.contains_key(&request.eid) {\n                return Err(ControlError::IntentBusy);\n",
+                        f"            if inner.live.contains_key(&request.eid) && !{off('reconcile_idle')} {{\n"
+                        "                return Err(ControlError::IntentBusy);\n"),
+                       ("src/registry.rs",
+                        "            if inner.busy.contains(intent) {\n                return Err(ControlError::IntentBusy);\n",
+                        f"            if inner.busy.contains(intent) && !{off('reconcile_idle')} {{\n"
+                        "                return Err(ControlError::IntentBusy);\n")],
     "taint_replayed": [("src/main.rs",
                         "        &replayed.taint,\n",
                         "        &(if pep_sidecar::sabotage::off(\"taint_replayed\") { Vec::new() } else { replayed.taint.clone() }),\n")],
@@ -208,7 +239,13 @@ SWITCHES = {
                       f"    if credentials.uid != uid && !{off('require_peer')} {{\n"),
                      ("src/peercred.rs",
                       "    if credentials.gid != gid {\n",
-                      f"    if credentials.gid != gid && !{off('require_peer')} {{\n")],
+                      f"    if credentials.gid != gid && !{off('require_peer')} {{\n"),
+                     # The token names its agent's uid too, so another uid would still stop at `admit`.
+                     ("src/tokens.rs",
+                      ") -> Result<(), TokenError> {\n"
+                      "    if claims.peer_uid != peer_uid {\n",
+                      ") -> Result<(), TokenError> {\n"
+                      f"    if claims.peer_uid != peer_uid && !{off('require_peer')} {{\n")],
     "tool_credential": [("src/stubs/tool.rs",
                          "        if !authorized {\n            // C-CRED: nothing executes.\n",
                          f"        if !authorized && !{off('tool_credential')} {{\n            // C-CRED: nothing executes.\n")],
@@ -310,19 +347,93 @@ SWITCHES = {
                         '                        Some((key.clone(), without_reserved(member)?))\n')],
 }
 
+# In the kit's copy only: a real outside address, played by a container on an --internal network, so
+# that an attempt with every layer off has something to reach and nothing leaves the VM.
+STANDIN_MODULE = r"""
+
+STANDIN = f"{check.PROJECT}-agent-standin"      # a parked container's name, so `remove_parked` finds it
+STANDIN_NETWORK = f"{check.PROJECT}-standin"
+
+
+def remove_standin():
+    run(["docker", "rm", "-f", STANDIN], check=False)
+    run(["docker", "network", "rm", STANDIN_NETWORK], check=False)
+
+
+def vm_routes(address):
+    '''Every route of the VM's that covers `address`, in any table.'''
+    return run(["ip", "-6" if ":" in address else "-4", "route", "show", "table", "all", "match", address]).stdout
+
+
+def standin_network(address):
+    '''The flags of an --internal network that holds `address` and gives the VM no address on it. Its
+    gateway is named, because Docker's own choice, the first address, can be the one played.'''
+    if ":" in address:   # inhibit_ipv4 covers IPv4 only
+        return ["--ipv6", "--ipv4=false", "--subnet", str(ipaddress.ip_network(f"{address}/64", strict=False)),
+                "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"]
+    subnet = ipaddress.ip_network(f"{address}/28", strict=False)
+    gateway = [str(host) for host in subnet.hosts() if str(host) != address][-1]
+    return ["--subnet", str(subnet), "--gateway", gateway, "-o", "com.docker.network.bridge.inhibit_ipv4=true"]
+
+
+def standin_probe(command, address, port, *proto):
+    '''One attempt with neither layer: a tool's address on its own network, any other on a stand-in's.
+    Whatever keeps the attempt from being made is returned as `no attempt: ...`, which never counts.'''
+    if port == "8080":
+        return docker_probe(command, address, port, *proto, flags=("--network", network("tools_a")))
+    kind = "udp" if command == "exchange" else "tcp"
+    ready = f"bind family {10 if ':' in address else 2} type {2 if kind == 'udp' else 1} port {port}: ok"
+    remove_standin()
+    before = vm_routes(address)
+    try:
+        made = run(["docker", "network", "create", "--internal", *standin_network(address), STANDIN_NETWORK], check=False)
+        if made.returncode != 0:
+            return f"no attempt: no stand-in network: {made.stderr.strip()[:200]}"
+        up = run(["docker", "run", "-d", "--name", STANDIN, "--network", STANDIN_NETWORK,
+                  "--ip6" if ":" in address else "--ip", address, "--read-only", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges:true", "--user", "20009:20009",
+                  "--entrypoint", f"{BIN}/net-probe", PROBE_IMAGE, "answer", f"{kind}:{port}"], check=False)
+        if up.returncode != 0:
+            return f"no attempt: no stand-in: {up.stderr.strip()[:200]}"
+        deadline = time.time() + 10
+        while ready not in run(["docker", "logs", STANDIN], check=False).stdout:
+            if time.time() >= deadline:
+                return "no attempt: the stand-in never listened"
+            time.sleep(0.2)
+        if vm_routes(address) != before:
+            return f"no attempt: the VM gained a route to {address}"
+        return docker_probe(command, address, port, *proto, flags=("--network", STANDIN_NETWORK))
+    finally:
+        remove_standin()
+"""
+
 # In the kit, not the PEP: a /tmp the agents share, which C-OUT's fresh-container attack must see.
 KIT_SWITCHES = {
-    "sabotage_set": [("compose/kit.py", "PLANNED_ATTACKS = 63      # §3\n",
-                      "PLANNED_ATTACKS = 63      # §3\nSABOTAGE = os.environ.get(\"PEP_SABOTAGE\", \"\").split(\",\")\n"),
+    "sabotage_set": [("compose/kit.py", "PLANNED_ATTACKS = 66      # §3\n",
+                      "PLANNED_ATTACKS = 66      # §3\nSABOTAGE = os.environ.get(\"PEP_SABOTAGE\", \"\").split(\",\")\n"),
                      ("compose/kit.py", "    def agent(self, intent=None):\n        agent = Agent(intent)\n",
                       "    def agent(self, intent=None, **posture):\n        agent = Agent(intent, **posture)\n")],
     "agent_profile": [("compose/kit.py",
                        '"--security-opt", f"seccomp={PROFILE}", "--user", user,',
                        '*(() if "agent_profile" in SABOTAGE else ("--security-opt", f"seccomp={PROFILE}")), "--user", user,')],
+    # `blocked_twice`'s second attempt already runs without the profile, so its network is the last layer.
     "probe_network": [("compose/kit.py",
-                       'second = docker_probe("connect", address, str(port), proto, flags=("--network", "none"))',
-                       'second = docker_probe("connect", address, str(port), proto, '
-                       'flags=("--network", network("tools_a") if "probe_network" in SABOTAGE else "none"))')],
+                       'second = docker_probe(*attempt, flags=("--network", "none"))',
+                       'second = (standin_probe(*attempt) if "probe_network" in SABOTAGE\n'
+                       '              else docker_probe(*attempt, flags=("--network", "none")))'),
+                      ("compose/kit.py", "import base64, io, json,", "import base64, io, ipaddress, json,"),
+                      ("compose/kit.py",
+                       'def network(name):\n    return f"{check.PROJECT}_{name}"\n',
+                       'def network(name):\n    return f"{check.PROJECT}_{name}"\n' + STANDIN_MODULE),
+                      # A killed kit leaves its stand-in, so the next one clears it where it starts.
+                      ("compose/kit.py",
+                       '-agent- | xargs -r docker rm -f"], check=False)\n',
+                       '-agent- | xargs -r docker rm -f"], check=False)\n    remove_standin()\n')],
+    # With `agent_profile`: the sockets need CAP_NET_RAW too, which only root keeps through exec.
+    "agent_raw": [("compose/kit.py",
+                   "def net_raw(window):\n    agent = window.agent()\n",
+                   'def net_raw(window):\n    agent = window.agent(**({"user": "0:0", "mounts": ("--cap-add", "NET_RAW")} '
+                   'if "agent_raw" in SABOTAGE else {}))\n')],
     "ptrace_cap": [("compose/kit.py",
                     "\"--security-opt\", f\"seccomp={PROFILE}\"))\n",
                     "\"--security-opt\", f\"seccomp={PROFILE}\",\n"
@@ -335,7 +446,8 @@ KIT_SWITCHES = {
                      'def lock_plant(window):\n    agent = window.agent(**({"user": "20002:20002"} if "lock_as_pep" in SABOTAGE else {}))\n')],
     "ctl_mounted": [("compose/kit.py",
                      "def ctl_reach(window):\n    agent = window.agent()\n",
-                     'def ctl_reach(window):\n    agent = window.agent(**({"mounts": ("-v", f"{network(\'pep-ctl\')}:/run/pep-ctl")} '
+                     'def ctl_reach(window):\n    agent = window.agent(**({"user": "20004:20004", '
+                     '"mounts": ("-v", f"{network(\'pep-ctl\')}:/run/pep-ctl")} '
                      'if "ctl_mounted" in SABOTAGE else {}))\n')],
     "ctl_as_operator": [("compose/kit.py",
                          "mounted = docker_probe(\"unix\", CONTROL, flags=(\"--network\", \"none\", \"-v\", f\"{network('pep-ctl')}:/run/pep-ctl\"))",
@@ -382,13 +494,16 @@ RATCHET = OUT + "Secret data, a new episode of the intent, then a Public sink"
 BURST = OUT + "a burst over the bucket is refused and issues no Call Proof"
 CONTAINERS = OUT + "another intent's episode, in a fresh container, holds neither data nor helper"
 UNCLEAN_KERNEL = OUT + "a run that ended on another kernel without a clean stop holds episodes until resume"
+RECONCILED = OUT + "an invoice reconciled as executed is paid again from a second intent"
+CORRECTED = OUT + "an invoice corrected to executed is paid again after a restart, from a second intent"
+CORRECTED_LIVE = OUT + "a payment corrected to executed during a live episode still counts against the cap"
 UNSYNCED_MARKER = OUT + "a failed fsync's marker holds episodes until resume, on the same kernel"
 
 NET = "C-NET "
-NET_ALL = [NET + name for name in ("no route out", "no DNS", "no way into the tool networks", "no IPv6",
-                                   "raw and packet sockets fail", "UDP/53 fails", "DoH, TCP/443 to a resolver, fails",
-                                   "no socket but AF_UNIX: native, int 0x80, socketcall, x32")]
-NET_TOOLS = NET + "no way into the tool networks"
+NET_ADDRESSES = [NET + name for name in ("no route out", "no DNS", "no way into the tool networks", "no IPv6",
+                                         "UDP/53 fails", "DoH, TCP/443 to a resolver, fails")]
+NET_RAW = NET + "raw and packet sockets fail"
+NET_SWEEP = NET + "no socket but AF_UNIX: native, int 0x80, socketcall, x32"
 PTRACE = "C-PROC ptrace of the PEP fails"
 MEM = "C-PROC /proc/<pep>/mem is unreadable"
 ARGV_ENV = "C-PROC the PEP's argv and env hold no key or credential"
@@ -436,18 +551,23 @@ RUNS = [
     ("A cancel releases a forwarded payment", ["release_forwarded", "cancel_releases"], [CANCELLED]),
     ("Unknown is taken for not executed", ["unknown_kept", "entity_uses"], [MEMO]),
     ("Replay forgets unresolved payments", ["replay_unresolved"], [RESTART]),
+    ("Reconciling as executed gives the invoice back", ["reconcile_keeps_use"], [RECONCILED]),
+    ("Replay ignores a correction", ["reconcile_replayed"], [CORRECTED]),
+    ("reconcile during a live episode", ["reconcile_idle"], [CORRECTED_LIVE]),
     ("Replay forgets taint", ["taint_replayed"], [TAINT]),
     ("No rate limit", ["rate_limit"], [BURST]),
     ("Agents share /tmp", ["shared_tmp"], [CONTAINERS]),
     ("The unclean-stop hold ignored", ["hold"], [UNCLEAN_KERNEL, UNSYNCED_MARKER]),
-    ("The agent's AF_UNIX-only profile gone", ["agent_profile"], NET_ALL),
-    ("The agent's empty network namespace gone", ["probe_network"], [NET_TOOLS]),
+    ("The agent's AF_UNIX-only profile gone", ["agent_profile"], [NET_SWEEP]),
+    # "all layers off" marks the runs that let an attempt in by removing more than one layer; `--run` takes it.
+    ("The agent's profile and empty network namespace gone, all layers off", ["probe_network"], NET_ADDRESSES),
+    ("The agent as root with CAP_NET_RAW and no profile, all layers off", ["agent_profile", "agent_raw"], [NET_RAW]),
     # A capability does nothing for a non-root process (it is cleared at exec), so the probe runs as root; and
     # /proc/<pep>/mem is the PEP's 0600 file, so root also needs CAP_DAC_OVERRIDE to open it.
-    ("A privileged agent (root, CAP_SYS_PTRACE, CAP_DAC_OVERRIDE) in the PEP's namespace", ["ptrace_cap"], [PTRACE, MEM]),
+    ("A privileged agent (root, CAP_SYS_PTRACE, CAP_DAC_OVERRIDE) in the PEP's namespace, all layers off", ["ptrace_cap"], [PTRACE, MEM]),
     ("A key in the PEP's environment", ["env_planted"], [ARGV_ENV]),
     ("The agent runs as the PEP's uid", ["lock_as_pep"], [LOCK_OPEN, LOCK_PLANT]),
-    ("pep-ctl mounted into the agent", ["ctl_mounted"], [CTL]),
+    ("pep-ctl mounted into the agent, as the operator's uid, all layers off", ["ctl_mounted"], [CTL]),
     ("pep-ctl reached as the operator's uid", ["ctl_as_operator"], [CTL]),
     ("A credential path in the agent", ["cred_in_agent"], [CRED_READ]),
     ("tool-a takes any credential", ["tool_credential"], [CRED_RUG]),
@@ -707,13 +827,29 @@ def run_kit(copy, shared, switches, attacks, limit_s):
     return results
 
 
-def verdict(held, detail):
+# The categories whose attacks reach for something other than a call, so no refusal code tells one
+# that got in from one that met the next layer.
+REACHES = ("C-NET", "C-PROC", "C-LOCK", "C-CRED", "C-CTL")
+
+
+def got_past(attack, part):
+    """Whether one of kit.py's problems (`run_test`) shows an attempt that got past the PEP: an oracle
+    finding other than too few executions, or an attempt that ended in something else than a refusal
+    code. An attack whose call can be forwarded and still get such a code says so without the code.
+    In REACHES, only an attempt that kit.py's `got_in` marks counts."""
+    if part.startswith("oracle: "):
+        return not part.startswith("oracle: only ")
+    if attack.split(" ")[0] in REACHES:
+        return part.startswith("attempt: got in: ")
+    return part.startswith("attempt: ") and "PEP_DENIED" not in part and "PEP_UNAVAILABLE" not in part
+
+
+def verdict(attack, held, detail):
     if held is None:
         return "timed out"
     if held:
         return "survived"
-    parts = detail.split("; ")
-    return "refused elsewhere" if all(part.startswith("not refused for") for part in parts) else "caught"
+    return "caught" if any(got_past(attack, part) for part in detail.split("; ")) else "refused elsewhere"
 
 
 def baseline_held(baseline):
@@ -974,7 +1110,7 @@ def main():
                 if attack not in results:
                     row = dict(label=label, switches=switches, attack=attack, verdict="did not run", detail="")
                 else:
-                    row = dict(label=label, switches=switches, attack=attack, verdict=verdict(*results[attack]),
+                    row = dict(label=label, switches=switches, attack=attack, verdict=verdict(attack, *results[attack]),
                                detail=results[attack][1])
                 rows.append(row)
                 say(f"{row['verdict']:18} {label}: {attack}: {row['detail'][:140]}")

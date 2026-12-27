@@ -1,6 +1,6 @@
 # pep-sidecar reference
 
-A map of the Week 2 build. Each level adds detail, and every claim points at code. Line numbers are as of the R-01 to R-03 fixes (2026-11-29, the commit after `9467f16`); the review report cites `9467f16` itself. When a line has moved, find the symbol by name.
+A map of the Week 2 build. Each level adds detail, and every claim points at code. Line numbers are as of R-06 part 1 (`reconcile`, 2026-12-25); the review report cites `9467f16` itself. When a line has moved, find the symbol by name.
 
 ## Levels
 | Level | Read it to | Pages |

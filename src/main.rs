@@ -41,8 +41,7 @@ use pep_sidecar::actor::{self, Services};
 use pep_sidecar::config::{self, Config};
 use pep_sidecar::decision_log::DecisionLog;
 use pep_sidecar::engine::{
-    EntityClaims, EntityKind, HostAuthority, MAX_IN_FLIGHT, ServerState, ServerStates, Shared,
-    StoreError, UnresolvedEntities, encode_ulid,
+    HostAuthority, MAX_IN_FLIGHT, ServerState, ServerStates, Shared, StoreError, encode_ulid,
 };
 use pep_sidecar::http::Caps;
 use pep_sidecar::jcs;
@@ -53,7 +52,7 @@ use pep_sidecar::journal::{
 use pep_sidecar::lockfile::{MAX_ENVELOPE_BYTES, PinnedServer};
 use pep_sidecar::peercred::bind_safe_listener;
 use pep_sidecar::poll::{PollOutcome, Served, fetch, poll, scanned_payload};
-use pep_sidecar::registry::{Registry, RegistryConfig, connection_share, new_ulid};
+use pep_sidecar::registry::{Registry, RegistryConfig, connection_share, new_ulid, restore_blocks};
 use pep_sidecar::serve::{
     self, AgentContext, ControlContext, accept_agents, accept_loop, serve_control,
 };
@@ -219,28 +218,8 @@ fn run(path: &Path) -> Result<(), String> {
                 .map_err(|error| format!("server states: {error}"))?;
         }
     }
-    let unresolved = Arc::new(UnresolvedEntities::empty());
-    for entity in &replayed.unresolved {
-        unresolved
-            .insert(entity)
-            .map_err(|error| format!("unresolved set: {error}"))?;
-    }
-    // The invoices earlier boots paid or left unresolved (RV5 V1). An intent the config no longer
-    // names may have been an invoice intent, so it counts (fail closed).
-    let claims = Arc::new(EntityClaims::empty());
-    for (intent, ledger) in &replayed.ledgers {
-        let recipients = config
-            .intents
-            .get(intent)
-            .is_some_and(|known| known.intent.entities.ids.kind() == EntityKind::Recipient);
-        if !recipients {
-            for (entity, uses) in &ledger.entity_uses {
-                claims
-                    .restore(entity, *uses)
-                    .map_err(|error| format!("invoice claims: {error}"))?;
-            }
-        }
-    }
+    let (unresolved, claims) = restore_blocks(&replayed, &config.intents)
+        .map_err(|error| format!("blocked entities: {error}"))?;
     let shared = Shared {
         labels,
         servers: servers.clone(),
@@ -298,7 +277,8 @@ fn run(path: &Path) -> Result<(), String> {
             skew_secs: limits.clock_skew_ms.checked_div(1000).unwrap_or(0),
         },
         episode_key,
-        replayed.ledgers.into_iter().collect::<BTreeMap<_, _>>(),
+        replayed.ledgers,
+        replayed.settled,
         shared,
         services,
     );
@@ -323,8 +303,9 @@ fn run(path: &Path) -> Result<(), String> {
     if let Some((why, previous)) = why {
         LOG.line(&format!(
             "pep-sidecar: {why}, so its last journal records may be lost; no episode starts \
-             until the operator checks its payments against the broker's log and its writes \
-             against the tools, then sends `resume`"
+             until the operator checks its payments against the provider's own records, by F-07 \
+             key, and its writes against the tools, then sends `resume`; a line missing from the \
+             broker's log proves nothing, as the same crash can lose it"
         ));
         registry.hold_until_resumed(previous, unsynced.then_some(marker));
     }

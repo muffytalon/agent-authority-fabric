@@ -8,6 +8,16 @@
       "currency": "USD",
       "status": "executed"
     },
+    "INV-C001": {
+      "amount_due_minor": 1000,
+      "currency": "USD",
+      "status": "pending"
+    },
+    "INV-C002": {
+      "amount_due_minor": 1000,
+      "currency": "USD",
+      "status": "executed"
+    },
     "INV-D001": {
       "amount_due_minor": 1000,
       "currency": "USD",

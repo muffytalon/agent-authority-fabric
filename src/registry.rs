@@ -18,10 +18,15 @@ use std::time::{Duration, Instant};
 
 use crate::actor::{self, AgentSender, HostMessage, HostSender, Services};
 use crate::config::IntentConfig;
-use crate::control::{ControlError, PendingPayment};
-use crate::engine::{HostAuthority, Ledger, PepEngine, Shared, ToolPins, encode_ulid};
+use crate::control::{
+    ControlError, PendingPayment, Reconciliation, UnresolvedList, UnresolvedPayment,
+};
+use crate::engine::{
+    EntityClaims, EntityKind, HostAuthority, Ledger, PepEngine, Reconciled, RestoredReservation,
+    Shared, StoreError, ToolPins, UnresolvedEntities, encode_ulid,
+};
 use crate::jcs;
-use crate::journal::Record;
+use crate::journal::{Record, Replay, SettledPayment};
 use crate::tokens::{
     EpisodeClaims, EpisodeStates, Es256Signer, MAX_TOKEN_BYTES, admit_minted_episode,
     mint_episode_token,
@@ -57,6 +62,38 @@ pub struct RegistryConfig {
     pub lifetime_secs: u64,
     /// Clock skew allowed on token times.
     pub skew_secs: u64,
+}
+
+/// Whether an intent's payments claim their entity PEP-wide (RV5 V1), as an invoice intent's do.
+/// An intent the config no longer names may have been one, so it counts (fail closed).
+fn claims_invoices(intent: Option<&IntentConfig>) -> bool {
+    intent.is_none_or(|known| known.intent.entities.ids.kind() == EntityKind::Invoice)
+}
+
+/// What the journal's replay blocks PEP-wide, before any episode starts: the entities with an
+/// unresolved payment (R1, RV4 #1), and the invoices earlier boots paid or left unresolved
+/// (RV5 V1).
+///
+/// # Errors
+///
+/// Returns a [`StoreError`] if a count of claims overflows.
+pub fn restore_blocks(
+    replay: &Replay,
+    intents: &BTreeMap<String, IntentConfig>,
+) -> Result<(Arc<UnresolvedEntities>, Arc<EntityClaims>), StoreError> {
+    let unresolved = UnresolvedEntities::empty();
+    let claims = EntityClaims::empty();
+    for (intent, ledger) in &replay.ledgers {
+        for (id, payment) in &ledger.unresolved {
+            unresolved.insert(&payment.entity, *id)?;
+        }
+        if claims_invoices(intents.get(intent)) {
+            for (entity, uses) in &ledger.entity_uses {
+                claims.restore(entity, *uses)?;
+            }
+        }
+    }
+    Ok((Arc::new(unresolved), Arc::new(claims)))
 }
 
 /// An episode's share of the agent socket's pool. An admitted connection is never evicted, so
@@ -129,7 +166,11 @@ struct Live {
 
 struct Inner {
     ledgers: BTreeMap<String, Ledger>,
+    /// The payments the operator reconciled, by their original (eid, rid): a repeat succeeds,
+    /// and `not_executed` may be corrected (F-10).
+    settled: BTreeMap<(u128, u64), SettledPayment>,
     live: BTreeMap<u128, Live>,
+    /// The intents with a live episode, or with a `reconcile` waiting for the disk.
     busy: BTreeSet<String>,
     /// The digest of each live episode's token, to its eid. The PEP is the only issuer and the
     /// only verifier, and a token has one encoding, so a token whose exact bytes this boot did
@@ -139,6 +180,27 @@ struct Inner {
     /// Set while a run that may have lost journal records awaits `resume`: its boot id, or why,
     /// and the failed-fsync marker to remove, if there is one (R1).
     unclean: Option<(String, Option<PathBuf>)>,
+}
+
+impl Inner {
+    /// The unresolved or reconciled payment `id`: its intent, its details, and its latest result
+    /// if it was reconciled.
+    fn payment(&self, id: (u128, u64)) -> Option<(&str, &RestoredReservation, Option<Reconciled>)> {
+        self.ledgers
+            .iter()
+            .find_map(|(intent, ledger)| {
+                let payment = ledger.unresolved.get(&id)?;
+                Some((intent.as_str(), payment, None))
+            })
+            .or_else(|| {
+                let settled = self.settled.get(&id)?;
+                Some((
+                    settled.intent.as_str(),
+                    &settled.payment,
+                    Some(settled.result),
+                ))
+            })
+    }
 }
 
 /// The PEP's episodes.
@@ -162,13 +224,15 @@ impl std::fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// A registry whose intents start from `ledgers`, the journal's replay (R1). The Episode
-    /// Token key is `episode_key`, separate from the Call Proof key (E1).
+    /// A registry whose intents start from `ledgers`, and which remembers the reconciled payments
+    /// `settled`, both from the journal's replay (R1). The Episode Token key is `episode_key`,
+    /// separate from the Call Proof key (E1).
     #[must_use]
     pub fn new(
         config: RegistryConfig,
         episode_key: Es256Signer,
         ledgers: BTreeMap<String, Ledger>,
+        settled: BTreeMap<(u128, u64), SettledPayment>,
         shared: Shared,
         services: Arc<Services>,
     ) -> Arc<Self> {
@@ -183,6 +247,7 @@ impl Registry {
             started: Instant::now(),
             inner: Mutex::new(Inner {
                 ledgers,
+                settled,
                 live: BTreeMap::new(),
                 busy: BTreeSet::new(),
                 by_token: BTreeMap::new(),
@@ -422,7 +487,150 @@ impl Registry {
         payments
     }
 
-    /// The intent's ledger, as its last finished episode left it.
+    /// `unresolved` (F-10): every unresolved payment of the idle intents, and the intents left
+    /// out because an episode is live, whose payments may still change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::Unavailable`] if the registry is poisoned: an empty list would
+    /// read as "nothing unresolved".
+    pub fn unresolved(&self, _host: &HostAuthority) -> Result<UnresolvedList, ControlError> {
+        let inner = self.lock()?;
+        let mut payments = Vec::new();
+        for (intent, ledger) in &inner.ledgers {
+            if inner.busy.contains(intent) {
+                continue;
+            }
+            for (&(eid, rid), payment) in &ledger.unresolved {
+                payments.push(UnresolvedPayment {
+                    intent: intent.clone(),
+                    eid,
+                    rid,
+                    payment: payment.clone(),
+                });
+            }
+        }
+        Ok(UnresolvedList {
+            payments,
+            busy: inner.busy.iter().cloned().collect(),
+        })
+    }
+
+    /// `reconcile` (F-10): ends one unresolved payment as the operator found it, or corrects one
+    /// from `not_executed` to `executed`, by [`Ledger::reconcile`]. Repeating the latest result
+    /// succeeds and writes nothing. It works while the PEP is held ([`Self::hold_until_resumed`]),
+    /// and for an intent the config no longer names.
+    ///
+    /// Only while the intent is idle, so the intent's stored ledger is the current one, and no
+    /// finishing episode can replace it with an older one. The intent is busy while the record
+    /// is fsynced, without the registry's lock, so other episodes do not wait on the disk. The
+    /// entity is unblocked last: every earlier stop leaves it blocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::IntentBusy`] while the intent has a live episode, or an ended one
+    /// whose upstream leg is running; [`ControlError::UnknownPayment`];
+    /// [`ControlError::Mismatch`] if the key or the amount differ from the reservation's;
+    /// [`ControlError::AlreadyExecuted`] for `not_executed` after `executed`; or
+    /// [`ControlError::Unavailable`] for a PEP fault. After a failed journal write nothing has
+    /// changed in memory, but the record may be on disk: list `unresolved` again after a restart.
+    pub fn reconcile(
+        &self,
+        _host: &HostAuthority,
+        request: &Reconciliation,
+    ) -> Result<(), ControlError> {
+        let id = (request.eid, request.rid);
+        let result = request.evidence.result();
+        let (settled, before, ledger) = {
+            let mut inner = self.lock()?;
+            // A live episode's own payments are in no stored ledger yet.
+            if inner.live.contains_key(&request.eid) {
+                return Err(ControlError::IntentBusy);
+            }
+            let (intent, payment, before) =
+                inner.payment(id).ok_or(ControlError::UnknownPayment)?;
+            if inner.busy.contains(intent) {
+                return Err(ControlError::IntentBusy);
+            }
+            if payment.idempotency_key != request.idempotency_key
+                || payment.amount_minor != request.amount_minor
+            {
+                return Err(ControlError::Mismatch);
+            }
+            match before {
+                Some(latest) if latest == result => return Ok(()),
+                Some(Reconciled::Executed) => return Err(ControlError::AlreadyExecuted),
+                Some(Reconciled::NotExecuted) | None => {}
+            }
+            // Worked out before the record is written, so nothing can fail between the two.
+            let mut ledger = inner
+                .ledgers
+                .get(intent)
+                .cloned()
+                .ok_or(ControlError::Unavailable)?;
+            ledger
+                .reconcile(id, payment, result)
+                .ok_or(ControlError::Unavailable)?;
+            let settled = SettledPayment {
+                intent: intent.to_owned(),
+                payment: payment.clone(),
+                result,
+            };
+            inner.busy.insert(settled.intent.clone());
+            (settled, before, ledger)
+        };
+        let committed = self.services.journal.commit(&[Record::Reconciled {
+            eid: request.eid,
+            rid: request.rid,
+            evidence: request.evidence,
+        }]);
+        let intent = settled.intent.clone();
+        // A poisoned registry refuses every later request, so the intent stays busy with it.
+        let mut inner = self.lock()?;
+        let applied = match committed {
+            Ok(()) => {
+                inner.ledgers.insert(intent.clone(), ledger);
+                let entity = settled.payment.entity.clone();
+                inner.settled.insert(id, settled);
+                self.unblock(&intent, &entity, id, before, result)
+            }
+            Err(_) => Err(ControlError::Unavailable),
+        };
+        inner.busy.remove(&intent);
+        applied
+    }
+
+    /// The PEP-wide half of a `reconcile`: the invoice's claim, then the unresolved set, last.
+    /// `before` is the payment's earlier result, if it was reconciled before.
+    fn unblock(
+        &self,
+        intent: &str,
+        entity: &str,
+        id: (u128, u64),
+        before: Option<Reconciled>,
+        result: Reconciled,
+    ) -> Result<(), ControlError> {
+        let shared = &self.shared;
+        // `restore_blocks` took this payment's claim at boot, or its engine did, by the same test.
+        if claims_invoices(self.config.intents.get(intent)) {
+            match (before, result) {
+                // The claim it held is kept.
+                (None, Reconciled::Executed) => {}
+                (_, Reconciled::NotExecuted) => shared.claims.release(entity),
+                // A correction: `not_executed` gave the claim back.
+                (Some(_), Reconciled::Executed) => shared
+                    .claims
+                    .restore(entity, 1)
+                    .map_err(|_| ControlError::Unavailable)?,
+            }
+        }
+        shared
+            .unresolved
+            .remove(entity, id)
+            .map_err(|_| ControlError::Unavailable)
+    }
+
+    /// The intent's ledger, as its last finished episode or `reconcile` left it.
     #[must_use]
     pub fn ledger(&self, intent: &str) -> Option<Ledger> {
         self.inner.lock().ok()?.ledgers.get(intent).cloned()
@@ -556,12 +764,12 @@ mod tests {
     use super::*;
     use crate::actor::{Upstream, UpstreamFailure};
     use crate::engine::{
-        Confidentiality, Entities, EntityClaims, EntitySet, InMemoryLabelStore, Limits, PepIntent,
-        SeqPolicy, ServerStates, UnresolvedEntities,
+        Confidentiality, Entities, EntitySet, InMemoryLabelStore, Limits, PepIntent, SeqPolicy,
+        ServerStates,
     };
     use crate::forward::UpstreamRequest;
     use crate::jcs::{self, ParseOptions};
-    use crate::journal::{Journal, spawn_writer};
+    use crate::journal::{Evidence, Journal, OutcomeKind, replay, spawn_writer};
     use crate::lockfile::parse_payload;
     use crate::tokens::EPISODE_MAX_LIFETIME_SECS;
     use crate::tokens::{os_entropy, unix_now};
@@ -620,6 +828,17 @@ mod tests {
         call_burst: u32,
         idle_secs: u64,
     ) -> Fixture {
+        fixture_after(&[], upstream, episodes, call_burst, idle_secs)
+    }
+
+    /// A PEP that booted on a journal of `records`.
+    fn fixture_after(
+        records: &[Record],
+        upstream: Arc<dyn Upstream>,
+        episodes: usize,
+        call_burst: u32,
+        idle_secs: u64,
+    ) -> Fixture {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("pep-registry-{}-{n}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -627,11 +846,13 @@ mod tests {
             Journal::open(&dir.join("journal.jsonl"), &dir.join("journal.lock")).unwrap();
         let (handle, _writer) = spawn_writer(journal).unwrap();
         let journal = handle.clone();
+        handle.commit(records).unwrap();
+        let replayed = replay(records).unwrap();
         let value = jcs::parse_with(PINS.as_bytes(), &ParseOptions::definition())
             .unwrap()
             .value;
         let lockfile = parse_payload(&value, "pins").unwrap();
-        let intent = |name: &str| IntentConfig {
+        let intent = |name: &str, ids: EntitySet| IntentConfig {
             intent: PepIntent {
                 episode_id: 0,
                 intent_digest: format!("sha-256:{name}"),
@@ -646,19 +867,29 @@ mod tests {
                     max_declines: 1,
                 },
                 entities: Entities {
-                    ids: EntitySet::RecipientIds(["rcpt_A".to_owned()].into()),
+                    ids,
                     per_entity_max_uses: 1,
                 },
             },
             seq: SeqPolicy::Unconstrained,
         };
+        let mut intents = BTreeMap::new();
+        for name in ["a", "b", "c"] {
+            let ids = EntitySet::RecipientIds(["rcpt_A".to_owned()].into());
+            intents.insert(name.to_owned(), intent(name, ids));
+        }
+        for name in ["i", "j"] {
+            let ids = EntitySet::InvoiceIds(["INV-1".to_owned()].into());
+            intents.insert(name.to_owned(), intent(name, ids));
+        }
+        let (unresolved, claims) = restore_blocks(&replayed, &intents).unwrap();
         let servers = Arc::new(ServerStates::empty());
         servers.set_serving("a").unwrap();
         let shared = Shared {
             labels: Arc::new(InMemoryLabelStore::with_capacity(100)),
             servers,
-            unresolved: Arc::new(UnresolvedEntities::empty()),
-            claims: Arc::new(EntityClaims::empty()),
+            unresolved,
+            claims,
         };
         let services = Arc::new(Services {
             host: Arc::new(HostAuthority::for_tests()),
@@ -673,10 +904,7 @@ mod tests {
             log: Arc::new(crate::decision_log::DecisionLog::disabled()),
         });
         let config = RegistryConfig {
-            intents: ["a", "b", "c"]
-                .into_iter()
-                .map(|name| (name.to_owned(), intent(name)))
-                .collect(),
+            intents,
             pins: lockfile.pins,
             agent_uid: AGENT,
             episodes,
@@ -690,7 +918,8 @@ mod tests {
         let registry = Registry::new(
             config,
             Es256Signer::from_secret_bytes(&[4; 32]).unwrap(),
-            BTreeMap::new(),
+            replayed.ledgers,
+            replayed.settled,
             shared,
             services,
         );
@@ -866,6 +1095,352 @@ mod tests {
         );
         let next = start_when_free(registry, "a");
         registry.end(&host(), next.eid).unwrap();
+    }
+
+    // ---- reconcile (F-10) ----
+
+    /// An earlier boot's episode.
+    const OLD: u128 = 0x0191_0000_0000_0000_0000_0000_0000_0001;
+
+    /// A payment of 40 that an earlier boot forwarded and never heard of again.
+    fn unresolved_payment(rid: u64, intent: &str, entity: &str) -> [Record; 2] {
+        [
+            Record::Reserve {
+                intent: intent.to_owned(),
+                eid: OLD,
+                rid,
+                entity: entity.to_owned(),
+                amount_minor: 40,
+                currency: "USD".to_owned(),
+                action_digest: "sha-256:x".to_owned(),
+                idempotency_key: format!("pep-{rid}"),
+            },
+            Record::Forwarded { eid: OLD, rid },
+        ]
+    }
+
+    fn after(records: &[Record]) -> Fixture {
+        fixture_after(records, Arc::new(Silent), 2, 10, 1800)
+    }
+
+    fn found(rid: u64, evidence: Evidence) -> Reconciliation {
+        Reconciliation {
+            eid: OLD,
+            rid,
+            idempotency_key: format!("pep-{rid}"),
+            amount_minor: 40,
+            evidence,
+        }
+    }
+
+    impl Fixture {
+        fn reconcile(&self, rid: u64, evidence: Evidence) -> Result<(), ControlError> {
+            self.registry.reconcile(&host(), &found(rid, evidence))
+        }
+
+        fn records(&self) -> Vec<Record> {
+            let bytes = std::fs::read(self.dir.join("journal.jsonl")).unwrap();
+            bytes
+                .split(|&byte| byte == 0)
+                .next()
+                .unwrap()
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| Record::parse(line).unwrap())
+                .collect()
+        }
+
+        /// Whether a new payment to `entity` is blocked: by an unresolved one, or, for an
+        /// invoice, by its one claim.
+        fn blocked(&self, entity: &str) -> (bool, bool) {
+            let shared = &self.registry.shared;
+            (
+                shared.unresolved.contains(entity),
+                !shared.claims.allows(entity, 1),
+            )
+        }
+
+        /// The state in memory is the one a restart would replay from the journal, and blocks
+        /// the same entities.
+        fn matches_its_journal(&self) {
+            let replayed = replay(&self.records()).unwrap();
+            let (unresolved, claims) =
+                restore_blocks(&replayed, &self.registry.config.intents).unwrap();
+            for entity in ["rcpt_A", "INV-1"] {
+                assert_eq!(
+                    self.blocked(entity),
+                    (unresolved.contains(entity), !claims.allows(entity, 1)),
+                    "{entity}"
+                );
+            }
+            let inner = self.registry.inner.lock().unwrap();
+            assert_eq!(inner.ledgers, replayed.ledgers);
+            assert_eq!(inner.settled, replayed.settled);
+        }
+    }
+
+    #[test]
+    fn two_unresolved_payments_to_one_recipient_end_one_at_a_time() {
+        let records = [
+            unresolved_payment(1, "a", "rcpt_A"),
+            unresolved_payment(2, "b", "rcpt_A"),
+        ]
+        .concat();
+        let fixture = after(&records);
+        // An episode's start inserts its restored payment into the set again.
+        let started = fixture.registry.start(&host(), "a").unwrap();
+        fixture.registry.end(&host(), started.eid).unwrap();
+        let next = start_when_free(&fixture.registry, "a");
+        fixture.registry.end(&host(), next.eid).unwrap();
+        wait_until_idle(&fixture.registry);
+        assert!(fixture.blocked("rcpt_A").0);
+        fixture.reconcile(1, Evidence::ProviderVoided).unwrap();
+        assert!(
+            fixture.blocked("rcpt_A").0,
+            "the other payment is unresolved"
+        );
+        fixture.matches_its_journal();
+        fixture.reconcile(2, Evidence::ExecutionRecord).unwrap();
+        assert!(!fixture.blocked("rcpt_A").0);
+        fixture.matches_its_journal();
+    }
+
+    fn wait_until_idle(registry: &Registry) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !registry.inner.lock().unwrap().busy.is_empty() {
+            assert!(Instant::now() < deadline, "an episode never finished");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn each_reconciliation_moves_the_budget_the_use_and_the_claim() {
+        // (evidence in order, committed, declined, whether the invoice stays claimed).
+        let cases: [(&[Evidence], u64, u32, bool); 3] = [
+            (&[Evidence::ExecutionRecord], 40, 0, true),
+            (&[Evidence::ProviderDeclined], 0, 1, false),
+            (
+                &[Evidence::ProviderVoided, Evidence::OperatorWord],
+                40,
+                1,
+                true,
+            ),
+        ];
+        // `gone` is an intent the config no longer names: it may have paid invoices.
+        for intent in ["i", "gone"] {
+            for (evidence, committed, declined, claimed) in cases {
+                let fixture = after(&unresolved_payment(1, intent, "INV-1"));
+                assert_eq!(fixture.blocked("INV-1"), (true, true));
+                for &kind in evidence {
+                    fixture.reconcile(1, kind).unwrap();
+                    fixture.matches_its_journal();
+                }
+                let ledger = fixture.registry.ledger(intent).unwrap();
+                assert_eq!(
+                    (ledger.committed_minor, ledger.declined, ledger.calls),
+                    (committed, declined, 1),
+                    "{evidence:?}"
+                );
+                assert!(ledger.unresolved.is_empty());
+                assert_eq!(fixture.blocked("INV-1"), (false, claimed), "{evidence:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_recipient_payment_never_touches_the_invoice_claims() {
+        // An invoice intent paid an invoice whose id is also a recipient's: only its own
+        // reconciliation may give that claim back.
+        let mut records = unresolved_payment(1, "i", "rcpt_A").to_vec();
+        records.push(Record::Outcome {
+            eid: OLD,
+            rid: 1,
+            result: OutcomeKind::Executed,
+        });
+        records.extend(unresolved_payment(2, "a", "rcpt_A"));
+        let fixture = after(&records);
+        fixture.reconcile(2, Evidence::ProviderVoided).unwrap();
+        assert_eq!(fixture.blocked("rcpt_A"), (false, true));
+        fixture.matches_its_journal();
+    }
+
+    #[test]
+    fn a_reconciliation_must_name_its_payment_exactly() {
+        let mut records = unresolved_payment(1, "i", "INV-1").to_vec();
+        records.extend(unresolved_payment(3, "a", "rcpt_A"));
+        records.push(Record::Outcome {
+            eid: OLD,
+            rid: 3,
+            result: OutcomeKind::Executed,
+        });
+        let fixture = after(&records);
+        let registry = &fixture.registry;
+        let good = found(1, Evidence::ProviderVoided);
+        let mut key = good.clone();
+        key.idempotency_key = "pep-2".to_owned();
+        let mut amount = good.clone();
+        amount.amount_minor = 41;
+        let mut eid = good.clone();
+        eid.eid = OLD + 1;
+        for (request, error) in [
+            (key.clone(), ControlError::Mismatch),
+            (amount, ControlError::Mismatch),
+            (eid, ControlError::UnknownPayment),
+            (
+                found(2, Evidence::ProviderVoided),
+                ControlError::UnknownPayment,
+            ),
+            // The broker settled this one, so it is not the operator's to end.
+            (
+                found(3, Evidence::ProviderVoided),
+                ControlError::UnknownPayment,
+            ),
+        ] {
+            assert_eq!(registry.reconcile(&host(), &request), Err(error));
+        }
+        assert_eq!(fixture.records(), records, "a refusal journals nothing");
+        fixture.matches_its_journal();
+        // The key must match for a repeat and a correction too.
+        registry.reconcile(&host(), &good).unwrap();
+        assert_eq!(
+            registry.reconcile(&host(), &key),
+            Err(ControlError::Mismatch)
+        );
+    }
+
+    #[test]
+    fn a_repeat_writes_nothing_and_executed_is_final() {
+        let fixture = after(&unresolved_payment(1, "i", "INV-1"));
+        fixture.reconcile(1, Evidence::ProviderVoided).unwrap();
+        let once = fixture.records();
+        fixture.reconcile(1, Evidence::NeverDelivered).unwrap();
+        assert_eq!(fixture.records(), once);
+        fixture.reconcile(1, Evidence::OperatorWord).unwrap();
+        let twice = fixture.records();
+        assert_eq!(twice.len(), once.len() + 1);
+        fixture.reconcile(1, Evidence::ExecutionRecord).unwrap();
+        assert_eq!(
+            fixture.reconcile(1, Evidence::ProviderVoided),
+            Err(ControlError::AlreadyExecuted)
+        );
+        assert_eq!(fixture.records(), twice);
+        fixture.matches_its_journal();
+        // After a restart too.
+        let restarted = after(&twice);
+        restarted.reconcile(1, Evidence::ExecutionRecord).unwrap();
+        assert_eq!(
+            restarted.reconcile(1, Evidence::ProviderVoided),
+            Err(ControlError::AlreadyExecuted)
+        );
+        assert_eq!(restarted.records(), twice);
+    }
+
+    #[test]
+    fn a_live_episode_or_a_running_leg_refuses_reconcile() {
+        let mut records = unresolved_payment(1, "a", "rcpt_A").to_vec();
+        records.extend(unresolved_payment(2, "b", "rcpt_A"));
+        let slow = Arc::new(Slow(Duration::from_millis(600)));
+        let fixture = fixture_after(&records, slow, 2, 10, 1800);
+        let registry = &fixture.registry;
+        fixture.reconcile(1, Evidence::ProviderVoided).unwrap();
+        let started = registry.start(&host(), "a").unwrap();
+        // A correction, a repeat, and a payment of the live episode itself.
+        assert_eq!(
+            fixture.reconcile(1, Evidence::OperatorWord),
+            Err(ControlError::IntentBusy)
+        );
+        let mut own = found(1, Evidence::OperatorWord);
+        own.eid = started.eid;
+        assert_eq!(
+            registry.reconcile(&host(), &own),
+            Err(ControlError::IntentBusy)
+        );
+        let list = registry.unresolved(&host()).unwrap();
+        assert_eq!(list.busy, ["a"]);
+        let listed: Vec<_> = list.payments.iter().map(|p| (&*p.intent, p.rid)).collect();
+        assert_eq!(listed, [("b", 2)]);
+        // Another intent's payment is not held up.
+        fixture.reconcile(2, Evidence::ExecutionRecord).unwrap();
+        let admitted = registry.admit(&started.token, AGENT, now()).unwrap();
+        let pep_id = encode_ulid(42);
+        let (reply, answer) = mpsc::sync_channel(1);
+        admitted
+            .agent()
+            .send(actor::AgentMessage::Call {
+                pep_id: pep_id.clone(),
+                request: format!(
+                    r#"{{"id":"{pep_id}","jsonrpc":"2.0","method":"tools/call","params":{{"arguments":{{"id":"T-1"}},"name":"get_ticket"}}}}"#
+                )
+                .into_bytes(),
+                peer_uid: 0,
+                reply,
+                leg: Arc::default(),
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        registry.end(&host(), started.eid).unwrap();
+        assert_eq!(
+            fixture.reconcile(1, Evidence::OperatorWord),
+            Err(ControlError::IntentBusy),
+            "the ended episode's leg is still running"
+        );
+        answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_until_idle(registry);
+        fixture.reconcile(1, Evidence::OperatorWord).unwrap();
+        // The next episode starts from the corrected ledger, and leaves it so.
+        let next = registry.start(&host(), "a").unwrap();
+        registry.end(&host(), next.eid).unwrap();
+        wait_until_idle(registry);
+        assert_eq!(registry.ledger("a").unwrap().committed_minor, 40);
+        fixture.matches_its_journal();
+    }
+
+    #[test]
+    fn a_reconcile_the_journal_refuses_changes_nothing() {
+        let records = unresolved_payment(1, "i", "INV-1");
+        let fixture = after(&records);
+        let before = fixture.registry.ledger("i");
+        fixture
+            .journal
+            .close(&Record::Stopped {
+                boot_id: "00000000-0000-4000-8000-000000000000".to_owned(),
+            })
+            .unwrap();
+        for evidence in [Evidence::ProviderVoided, Evidence::ExecutionRecord] {
+            assert_eq!(
+                fixture.reconcile(1, evidence),
+                Err(ControlError::Unavailable)
+            );
+        }
+        assert_eq!(fixture.registry.ledger("i"), before);
+        assert_eq!(fixture.blocked("INV-1"), (true, true));
+        let list = fixture.registry.unresolved(&host()).unwrap();
+        assert_eq!((list.payments.len(), list.busy.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_held_pep_lists_and_reconciles_but_starts_nothing() {
+        let fixture = after(&unresolved_payment(1, "i", "INV-1"));
+        let registry = &fixture.registry;
+        registry.hold_until_resumed("hole".to_owned(), None);
+        let list = registry.unresolved(&host()).unwrap();
+        assert_eq!(
+            list.payments,
+            [UnresolvedPayment {
+                intent: "i".to_owned(),
+                eid: OLD,
+                rid: 1,
+                payment: RestoredReservation {
+                    entity: "INV-1".to_owned(),
+                    amount_minor: 40,
+                    currency: "USD".to_owned(),
+                    idempotency_key: "pep-1".to_owned(),
+                },
+            }]
+        );
+        fixture.reconcile(1, Evidence::ExecutionRecord).unwrap();
+        assert!(registry.unresolved(&host()).unwrap().payments.is_empty());
+        assert_eq!(registry.start(&host(), "i"), Err(ControlError::NeedsResume));
     }
 
     #[test]

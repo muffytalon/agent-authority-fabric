@@ -704,6 +704,12 @@ fn answer_control(body: &[u8], context: &ControlContext) -> control::ControlRepl
         ControlRequest::EndEpisode { eid } => registry.end(host, eid).map(|()| control::done()),
         ControlRequest::Pending => control::pending(&registry.pending(host)),
         ControlRequest::Resume => registry.resume(host).map(|()| control::done()),
+        ControlRequest::Unresolved => registry
+            .unresolved(host)
+            .and_then(|list| control::unresolved(&list)),
+        ControlRequest::Reconcile(request) => {
+            registry.reconcile(host, &request).map(|()| control::done())
+        }
         ControlRequest::TrustedInput {
             eid,
             input_id,

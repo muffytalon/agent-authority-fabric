@@ -11,14 +11,30 @@
 //! | `trusted_input` | `eid`, `input_id`, `value`, `conf` | `{}` |
 //! | `pending` | — | `approvals`: `eid`, `rid`, `tool`, `arguments`, `action_digest`, `amount_minor` |
 //! | `approve`, `decline` | `eid`, `rid`, `action_digest`, `amount_minor` | `{}` |
+//! | `resume` | — | `{}` |
+//! | `unresolved` | — | `payments`: `intent`, `eid`, `rid`, `entity`, `amount_minor`, `currency`, `idempotency_key`; `busy`: the intents not listed |
+//! | `reconcile` | `eid`, `rid`, `idempotency_key`, `amount_minor`, `result`, `evidence` | `{}` |
+//!
+//! `reconcile` ends one unresolved payment (F-10). `evidence` says what the operator found by its
+//! F-07 key, and must support `result` ([`Evidence::result`]):
+//!
+//! | `evidence` | `result` |
+//! |---|---|
+//! | `execution_record`: any record says it executed | `executed` |
+//! | `operator_word`: only the operator's word | `executed` |
+//! | `provider_declined`, `provider_voided`: the provider's final negative record | `not_executed` |
+//! | `never_delivered`: the broker's last line is `rejected`, and the provider has no execution | `not_executed` |
+//!
+//! With no record, a pending payment or no answer, the payment stays unresolved.
 //!
 //! A reply is `{"result": …}`, or `{"error": code}` with one of [`ControlError`]'s codes. The
 //! operator is trusted, so errors say what went wrong; the agent never sees them.
 
 use crate::config::{Fields, LoadError};
-use crate::engine::{Confidentiality, decode_ulid, encode_ulid};
+use crate::engine::{Confidentiality, RestoredReservation, decode_ulid, encode_ulid};
 use crate::http::Status;
 use crate::jcs::{self, JcsValue, ObjectWriter};
+use crate::journal::Evidence;
 
 /// The control socket's request target.
 pub const CONTROL_ENDPOINT: &str = "/control";
@@ -35,6 +51,22 @@ pub struct Approval {
     pub action_digest: String,
     /// The reserved amount in minor units.
     pub amount_minor: u64,
+}
+
+/// The operator's finding on one unresolved payment: the key and the amount must match the
+/// journaled reservation, so it cannot end a payment the operator did not look up (F-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// The payment's original episode.
+    pub eid: u128,
+    /// The reservation.
+    pub rid: u64,
+    /// The payment's F-07 idempotency key.
+    pub idempotency_key: String,
+    /// The reserved amount in minor units.
+    pub amount_minor: u64,
+    /// What the operator found, which implies the result.
+    pub evidence: Evidence,
 }
 
 /// One control request.
@@ -68,8 +100,14 @@ pub enum ControlRequest {
     /// Decline it.
     Decline(Approval),
     /// Resume after a run that may have lost its last journal records (R1): the operator has
-    /// checked that run's payments against the broker's log, and its writes against the tools.
+    /// checked that run's payments against the provider's own records, by F-07 key, and its
+    /// writes against the tools. The broker's log is not synced, so the same crash can lose its
+    /// last lines, and a missing line proves nothing.
     Resume,
+    /// List the unresolved payments of every idle intent (F-10).
+    Unresolved,
+    /// End an unresolved payment (F-10).
+    Reconcile(Reconciliation),
 }
 
 /// Why a control request failed.
@@ -93,8 +131,9 @@ pub enum ControlError {
     /// No reservation of that rid awaits approval.
     #[error("no such payment awaits approval")]
     NotAwaiting,
-    /// The reservation awaits approval, but its digest or amount differ (H1).
-    #[error("approval does not match the payment")]
+    /// The reservation awaits approval, but its digest or amount differ (H1); or the payment is
+    /// unresolved, but its F-07 key or amount differ (F-10).
+    #[error("the request does not match the payment")]
     Mismatch,
     /// The engine refused the request.
     #[error("refused by the engine")]
@@ -105,6 +144,12 @@ pub enum ControlError {
     /// The last run may have lost journal records, so no episode starts until `resume` (R1).
     #[error("the last run stopped uncleanly; resume first")]
     NeedsResume,
+    /// No unresolved or reconciled payment has that eid and rid (F-10).
+    #[error("no such unresolved payment")]
+    UnknownPayment,
+    /// The payment was reconciled as `executed`, which is final (F-10).
+    #[error("the payment was already reconciled as executed")]
+    AlreadyExecuted,
 }
 
 impl ControlError {
@@ -122,6 +167,8 @@ impl ControlError {
             Self::Refused => "refused",
             Self::Unavailable => "unavailable",
             Self::NeedsResume => "needs_resume",
+            Self::UnknownPayment => "unknown_payment",
+            Self::AlreadyExecuted => "already_executed",
         }
     }
 }
@@ -166,6 +213,26 @@ pub fn parse(body: &[u8]) -> Result<ControlRequest, ControlError> {
         }
         "pending" => ControlRequest::Pending,
         "resume" => ControlRequest::Resume,
+        "unresolved" => ControlRequest::Unresolved,
+        "reconcile" => {
+            let eid = eid(&mut fields)?;
+            let rid = fields.u64("rid")?;
+            let idempotency_key = fields.string("idempotency_key")?.to_owned();
+            let amount_minor = fields.u64("amount_minor")?;
+            let result = fields.string("result")?;
+            let evidence = Evidence::from_name(fields.string("evidence")?)
+                .filter(|evidence| evidence.result().name() == result)
+                .ok_or_else(|| {
+                    ControlError::BadRequest("evidence: does not support that result".to_owned())
+                })?;
+            ControlRequest::Reconcile(Reconciliation {
+                eid,
+                rid,
+                idempotency_key,
+                amount_minor,
+                evidence,
+            })
+        }
         "approve" | "decline" => {
             let approval = Approval {
                 eid: eid(&mut fields)?,
@@ -212,6 +279,28 @@ pub struct PendingPayment {
     pub amount_minor: u64,
     /// The intent's currency.
     pub currency: String,
+}
+
+/// One unresolved payment, as `unresolved` lists it (F-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedPayment {
+    /// Its intent's config name.
+    pub intent: String,
+    /// The episode that made it.
+    pub eid: u128,
+    /// The reservation.
+    pub rid: u64,
+    /// The payment.
+    pub payment: RestoredReservation,
+}
+
+/// What `unresolved` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedList {
+    /// The unresolved payments of the idle intents.
+    pub payments: Vec<UnresolvedPayment>,
+    /// The intents not listed, because an episode is live: end it, then list again.
+    pub busy: Vec<String>,
 }
 
 /// A reply: its HTTP status, and its JSON body.
@@ -275,18 +364,50 @@ pub fn started(eid: u128, token: &str, exp: u64) -> Result<ControlReply, Control
     Ok(ok(&result))
 }
 
+/// A number in a reply.
+fn int(value: u64) -> Result<JcsValue, ControlError> {
+    i64::try_from(value)
+        .ok()
+        .and_then(JcsValue::int)
+        .ok_or(ControlError::Unavailable)
+}
+
+/// The `unresolved` result.
+///
+/// # Errors
+///
+/// Returns [`ControlError::Unavailable`] if a number is beyond the safe-integer range.
+pub fn unresolved(list: &UnresolvedList) -> Result<ControlReply, ControlError> {
+    let mut payments = Vec::new();
+    for entry in &list.payments {
+        let payment = ObjectWriter::begin()
+            .value("amount_minor", &int(entry.payment.amount_minor)?)
+            .string("currency", entry.payment.currency.as_str())
+            .string("eid", &encode_ulid(entry.eid))
+            .string("entity", entry.payment.entity.as_str())
+            .string("idempotency_key", entry.payment.idempotency_key.as_str())
+            .string("intent", entry.intent.as_str())
+            .value("rid", &int(entry.rid)?);
+        payments.push(payment.finish());
+    }
+    let busy = list
+        .busy
+        .iter()
+        .map(|intent| JcsValue::string(intent.as_str()).to_canonical_bytes())
+        .collect::<Vec<_>>();
+    let result = ObjectWriter::begin()
+        .array("busy", busy)
+        .array("payments", payments)
+        .finish();
+    Ok(ok(&result))
+}
+
 /// The `pending` result.
 ///
 /// # Errors
 ///
 /// Returns [`ControlError::Unavailable`] if a number is beyond the safe-integer range.
 pub fn pending(payments: &[PendingPayment]) -> Result<ControlReply, ControlError> {
-    let int = |value: u64| {
-        i64::try_from(value)
-            .ok()
-            .and_then(JcsValue::int)
-            .ok_or(ControlError::Unavailable)
-    };
     let mut approvals = Vec::new();
     for payment in payments {
         let approval = ObjectWriter::begin()
@@ -377,6 +498,83 @@ mod tests {
                 Ok(expected)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_parses_only_evidence_that_supports_its_result() {
+        let eid = eid();
+        let body = |result: &str, evidence: &str| {
+            format!(
+                r#"{{"call":"reconcile","eid":"{eid}","rid":2,"idempotency_key":"pep-k","amount_minor":5,"result":"{result}","evidence":"{evidence}"}}"#
+            )
+        };
+        for (result, evidence, kind) in [
+            ("executed", "execution_record", Evidence::ExecutionRecord),
+            ("executed", "operator_word", Evidence::OperatorWord),
+            (
+                "not_executed",
+                "provider_declined",
+                Evidence::ProviderDeclined,
+            ),
+            ("not_executed", "provider_voided", Evidence::ProviderVoided),
+            ("not_executed", "never_delivered", Evidence::NeverDelivered),
+        ] {
+            assert_eq!(
+                request(&body(result, evidence)),
+                Ok(ControlRequest::Reconcile(Reconciliation {
+                    eid: EID,
+                    rid: 2,
+                    idempotency_key: "pep-k".to_owned(),
+                    amount_minor: 5,
+                    evidence: kind,
+                }))
+            );
+        }
+        for (result, evidence) in [
+            // The operator's word alone never frees money.
+            ("not_executed", "operator_word"),
+            ("not_executed", "execution_record"),
+            ("executed", "provider_voided"),
+            // No evidence of absence, and no other result.
+            ("not_executed", "no_record"),
+            ("pending", "provider_declined"),
+        ] {
+            assert_eq!(
+                bad(&body(result, evidence)),
+                "evidence: does not support that result"
+            );
+        }
+        assert_eq!(
+            request(r#"{"call":"unresolved"}"#),
+            Ok(ControlRequest::Unresolved)
+        );
+    }
+
+    #[test]
+    fn the_unresolved_list_is_canonical() {
+        let list = UnresolvedList {
+            payments: vec![UnresolvedPayment {
+                intent: "pay".to_owned(),
+                eid: EID,
+                rid: 2,
+                payment: RestoredReservation {
+                    entity: "INV-1".to_owned(),
+                    amount_minor: 5,
+                    currency: "USD".to_owned(),
+                    idempotency_key: "pep-k".to_owned(),
+                },
+            }],
+            busy: vec!["a\"b".to_owned()],
+        };
+        let body = unresolved(&list).unwrap().body;
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            format!(
+                r#"{{"result":{{"busy":["a\"b"],"payments":[{{"amount_minor":5,"currency":"USD","eid":"{}","entity":"INV-1","idempotency_key":"pep-k","intent":"pay","rid":2}}]}}}}"#,
+                eid()
+            )
+        );
+        assert_eq!(jcs::canonicalize(&body).unwrap(), body);
     }
 
     #[test]

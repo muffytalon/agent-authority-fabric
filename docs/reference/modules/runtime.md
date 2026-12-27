@@ -3,11 +3,11 @@
 ## `src/main.rs`
 | Symbol | Line | Contract |
 |---|---|---|
-| `main` | `:76` | `CONFIG`, `--check CONFIG` (the healthcheck) or `lock-scan CONFIG DRAFT` |
-| `run` | `:136` | The boot order in [architecture.md](../architecture.md). It refuses an agent with the PEP's own uid unless `test_shared_uids` is set (R-03, fixed) |
-| `spawn_signal_thread` | `:427` | SIGTERM or SIGINT writes `stopped`, then the process exits 0; a failed close exits non-zero |
-| `check_fd_budget` | `:473` | Refuses to boot below the file descriptors the limits need |
-| `first_polls`, `spawn_pollers` | `:581`, `:668` | Both apply a poll's outcome through one `apply_poll` (`:617`): quarantine in memory, then journal (R-14) |
+| `main` | `:75` | `CONFIG`, `--check CONFIG` (the healthcheck) or `lock-scan CONFIG DRAFT` |
+| `run` | `:135` | The boot order in [architecture.md](../architecture.md). It refuses an agent with the PEP's own uid unless `test_shared_uids` is set (R-03, fixed) |
+| `spawn_signal_thread` | `:408` | SIGTERM or SIGINT writes `stopped`, then the process exits 0; a failed close exits non-zero |
+| `check_fd_budget` | `:454` | Refuses to boot below the file descriptors the limits need |
+| `first_polls`, `spawn_pollers` | `:562`, `:649` | Both apply a poll's outcome through one `apply_poll` (`:598`): quarantine in memory, then journal (R-14) |
 
 ## `src/config.rs`
 | Symbol | Line | Contract |

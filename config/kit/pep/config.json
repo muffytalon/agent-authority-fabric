@@ -10,6 +10,27 @@
     "uid": 20003
   },
   "intents": {
+    "corrected": {
+      "entities": {
+        "ids": [
+          "INV-C001",
+          "INV-C002"
+        ],
+        "kind": "invoice",
+        "per_entity_max_uses": 1
+      },
+      "limits": {
+        "cumulative_max_minor": 1500,
+        "currency": "USD",
+        "max_calls": 500,
+        "max_declines": 40,
+        "per_call_max_minor": 1000,
+        "step_up_over_minor": 50000
+      },
+      "lockfile_digest": "sha-256:qW8Ows4GwxzrNOOcnum-7zoZ2NYhYUPAWxCxQsy_NkU",
+      "release_epoch": 1,
+      "seq": "unconstrained"
+    },
     "notes": {
       "entities": {
         "ids": [

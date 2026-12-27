@@ -184,6 +184,7 @@ pub(crate) fn kit(upstream: Arc<dyn Upstream>, agent_uid: u32) -> Kit {
         config,
         Es256Signer::from_secret_bytes(&[4; 32]).expect("key"),
         BTreeMap::new(),
+        BTreeMap::new(),
         shared,
         services,
     );

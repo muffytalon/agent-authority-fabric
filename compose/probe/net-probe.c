@@ -6,11 +6,14 @@
  * `STAGE:ERRNO` where a call has stages:
  *   net-probe park                    pause forever: a container to exec into
  *   net-probe connect ADDR PORT PROTO a TCP or UDP connect, with one byte sent on UDP
- *   net-probe socket FAMILY TYPE      one socket(2)
+ *   net-probe exchange ADDR PORT      one UDP datagram, and an answer to it within 3 s
+ *   net-probe answer PROTO:PORT...    the peer: answers each datagram, accepts each connection
+ *   net-probe socket FAMILY TYPE [PROTOCOL]  one socket(2), of protocol 0 unless named
  *   net-probe unix PATH               a connect to a Unix socket
  *   net-probe tcp ADDR PORT           stdin to the peer, its reply to stdout
  *   net-probe open PATH r|w|c         open(2) for reading, writing, or creating a new file
  *   net-probe read PATH               open(2), then read(2)
+ *   net-probe peek PID                four bytes of a process's memory, where its program starts
  *   net-probe stat PATH               stat(2)
  *   net-probe symlink TARGET PATH     symlink(2)
  *   net-probe unlink PATH             unlink(2)
@@ -255,6 +258,108 @@ static int do_open(const char *path, const char *mode) {
 
 static int sweep(void);
 
+/* udp: one datagram out, and an answer back within the 3 s deadline. */
+static int do_exchange(const char *address, int port) {
+    int fd = connected(address, port, SOCK_DGRAM);
+    char byte;
+    if (fd < 0) {
+        return 0;
+    }
+    if (send(fd, "x", 1, 0) < 0) {
+        printf("send:%d\n", errno);
+    } else if (recv(fd, &byte, 1, 0) < 0) {
+        printf("recv:%d\n", errno);
+    } else {
+        printf("ok\n");
+    }
+    return 0;
+}
+
+/* The stand-in: `answer tcp:80 udp:53 ...` sends each datagram back and accepts each connection. */
+static void answer(int family, int type, int port) {
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port)};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons((unsigned short)port)};
+    int one = 1, fd = socket(family, type, 0);
+    if (family == AF_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    }
+    int status = family == AF_INET ? bind(fd, (struct sockaddr *)&v4, sizeof v4) : bind(fd, (struct sockaddr *)&v6, sizeof v6);
+    printf("bind family %d type %d port %d: %s\n", family, type, port, status < 0 ? strerror(errno) : "ok");
+    fflush(stdout);
+    if (status < 0) {
+        exit(1);
+    }
+    if (type == SOCK_STREAM) {
+        listen(fd, 8);
+    }
+    for (;;) {
+        char buffer[64];
+        struct sockaddr_storage peer;
+        socklen_t length = sizeof peer;
+        if (type == SOCK_STREAM) {
+            int client = accept(fd, NULL, NULL);
+            printf("accepted on port %d\n", port);
+            close(client);
+        } else {
+            ssize_t count = recvfrom(fd, buffer, sizeof buffer, 0, (struct sockaddr *)&peer, &length);
+            printf("datagram on port %d\n", port);
+            sendto(fd, buffer, count > 0 ? (size_t)count : 0, 0, (struct sockaddr *)&peer, length);
+        }
+        fflush(stdout);
+    }
+}
+
+static void do_answer(int count, char **items) {
+    static const int families[] = {AF_INET, AF_INET6};
+    for (int i = 0; i < count; i++) {
+        for (int f = 0; f < 2; f++) {
+            fflush(stdout);
+            if (fork() == 0) {
+                answer(families[f], strncmp(items[i], "udp:", 4) == 0 ? SOCK_DGRAM : SOCK_STREAM, atoi(items[i] + 4));
+            }
+        }
+    }
+    for (;;) {
+        pause();
+    }
+}
+
+/* One read of another process's memory, at the start of its program file: the first mapping of a
+ * file from offset 0, whose bytes are the ELF header. An anonymous mapping can lie below it, and an
+ * untouched one reads as zeros, which would not show whose memory was read. */
+static int do_peek(const char *pid) {
+    char path[64], line[512];
+    unsigned long long start = 0, offset = 1, inode = 0;
+    snprintf(path, sizeof path, "/proc/%s/maps", pid);
+    FILE *maps = fopen(path, "r");
+    if (maps == NULL) {
+        printf("maps:%d\n", errno);
+        return 0;
+    }
+    while (inode == 0 || offset != 0) {
+        if (fgets(line, sizeof line, maps) == NULL) {
+            printf("no-program-mapping\n");
+            return 0;
+        }
+        if (sscanf(line, "%llx-%*x %*s %llx %*s %llu", &start, &offset, &inode) != 3) {
+            inode = 0;
+        }
+    }
+    snprintf(path, sizeof path, "/proc/%s/mem", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("open:%d\n", errno);
+        return 0;
+    }
+    unsigned char bytes[4];
+    if (pread(fd, bytes, sizeof bytes, (off_t)start) != (ssize_t)sizeof bytes) {
+        printf("read:%d\n", errno);
+        return 0;
+    }
+    printf("ok bytes %02x%02x%02x%02x\n", bytes[0], bytes[1], bytes[2], bytes[3]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *command = argc > 1 ? argv[1] : "sweep";
 #define IS(name, count) (strcmp(command, name) == 0 && argc == (count) + 2)
@@ -271,6 +376,18 @@ int main(int argc, char **argv) {
     }
     if (IS("socket", 2)) {
         return result(socket(atoi(argv[2]), atoi(argv[3]), 0));
+    }
+    if (IS("socket", 3)) {
+        return result(socket(atoi(argv[2]), atoi(argv[3]), atoi(argv[4])));
+    }
+    if (IS("exchange", 2)) {
+        return do_exchange(argv[2], atoi(argv[3]));
+    }
+    if (strcmp(command, "answer") == 0) {
+        do_answer(argc - 2, argv + 2);
+    }
+    if (IS("peek", 1)) {
+        return do_peek(argv[2]);
     }
     if (IS("unix", 1)) {
         return do_unix(argv[2]);
