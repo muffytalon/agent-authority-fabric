@@ -29,7 +29,7 @@ These ship in the library. Only the test images copy the test binaries (`Dockerf
 | `compose/kit.py` | G1 attacks and G3 replays | `attack` (`:339`), `run_test` (`:348`), `got_in` (`:286`), `controls` (`:407`), `g3_proofs` (`:1669`), `next_poll` (`:1730`), `boot_second_proofs` (`:1768`), `PER_CLASS` (`:65`, R-11) |
 | `compose/checks.py` | §3's 79 checks | — |
 | `compose/mutations.py` | G2 | `MUTATIONS` (`:287`) |
-| `compose/sabotage.py` | P-3 proofs for every G1 attack | `SWITCHES` (`:69`), `KIT_SWITCHES` (`:411`), `RUNS` (`:532`), `SABOTAGE_MODULE` (`:586`), `got_past` (`:835`), `verdict` (`:847`), `unfinished` (`:983`); R-05 |
+| `compose/sabotage.py` | P-3 proofs for every G1 attack | `SWITCHES` (`:70`), `KIT_SWITCHES` (`:412`), `RUNS` (`:543`), `SABOTAGE_MODULE` (`:597`), `got_past` (`:846`), `verdict` (`:858`), `unfinished` (`:1002`); R-05 |
 | `compose/latency.py` | G4 | `record` (`:280`) appends every block to `LEDGER` (`:61`) and `history` (`:319`) renders it (R-04); `switches` (`:268`) marks a block diagnostic; `main` (`:522`) |
 | `compose/conformance.py` | The MCP conformance suite | — |
 | `compose/gate1.py` | Runs everything and records provenance | `:33` |

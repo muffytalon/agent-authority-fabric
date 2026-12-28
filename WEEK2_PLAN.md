@@ -1740,7 +1740,7 @@ networks:
     | 2026-12-26, run4 | `601a4821`, uncommitted | 66 of 66 | 57 |
     | 2026-12-26, run6 | `2ef5f4ad`, uncommitted | 66 of 66 | **64** |
 
-    - **So the run on `e3249a6` does not meet G1's threshold of 50.** The generated `reports/Gate1 sabotage report.md` says 66 of 66 for run6: that is the tool's rule, which is still weaker than the owner's for the two attacks below.
+    - **So the run on `e3249a6` does not meet G1's threshold of 50.** The generated `reports/Gate1 sabotage report.md` first said 66 of 66 for run6, by the tool's rule, which was still weaker than the owner's for the two attacks below; since the fix of audit A-01 (the next entry) it says 64.
     - **Two attacks are held, not proven (Z15-R6-1, open).** Both held in the baseline, so neither is a bypass. This comes from reading the code, with no probe.
       - C-RES "an outcome forged by the tool server is stripped and never trusted". The tool claims `executed` for a payment it declined. With the stripping gone, `settle` in `src/stubs/broker.rs` adds its own outcome beside the forged one, `JcsObject::from_entries` refuses the duplicate key, and the broker answers `unknown`. The forged value is never trusted.
       - C-ENG "a control method sent on the agent socket". The switch `control_routed` turns every unknown method into `server/discover`, so the control methods get its public reply and no control action happens.
@@ -1752,6 +1752,12 @@ networks:
       - "no DNS" tries the nameservers in the agent's `resolv.conf`, then 1.0.0.1, and stops at the first that lets it in. That was the VM's own resolver address, 10.255.255.254, so 1.0.0.1 was not tried. "no way into the tool networks" stops at tool-a in the same way, so tool-b and the broker were not tried.
       - No row shows one network layer failing alone: these runs remove the profile and the empty network namespace together. The baseline checks each attempt under the profile, and again with no profile on network none.
       - `net-probe peek` read the process's first mapping, which can be an untouched anonymous one below the program, and that reads as zeros. It now reads the first mapping of a file from offset 0. The zeros were reproduced on a static-pie test program; the PEP's own maps were not saved, so for run5 the cause is inferred. In run6 the row reads the PEP's ELF header, 7f454c46.
+  - **Audit A-01 and A-02 of `f0ebae0..cce7ce8` (2026-12-27), fixed at the owner's ask.** `compose/sabotage.py`, its report and the documents; no Rust, and no suite run again.
+    - A-01 (S3): the generated sabotage report counted both attacks of Z15-R6-1, and `compose/gate1.py` reads its count from that report's headline, so the next suite run would have written 66 into the G1 row. `HELD_NOT_PROVEN` in `sabotage.py` now names the two, each with its reason. The report lists them under "Not yet proven" and gives 64 of 66; `gate1.py` is unchanged and reads 64.
+    - The pass rule only tightens (A-04): every attack must still be caught, the two named ones included, with no result unmoved, and now the attacks left unproven must be exactly the named ones. A name that is no attack fails the run.
+    - The committed report is run6's saved results rendered again with the new code (`r06/sabotage-full-run6.state.json`, sha256 `b13bafe3`), not a new run. Its date line says so.
+    - Evidence, in `reports/gate1-logs/r06/e9/a01/`: `cases.py` runs `write_report` and `gate1.py`'s own pattern on run6's saved results, 8 of 8 cases as expected (`cases.out`). Run6 passes with 64. A third unproven attack, a named attack's row lost or survived, a misspelled name, a result refused elsewhere, a baseline attack not held and a baseline of 65 each fail, and each passes once the rules that stop it are removed. No case passes here that fails on `cce7ce8`.
+    - A-02 (S4): line 7 of `reports/Gate1 results.md` kept "G1 is met on the proven basis" in the present tense. It now opens "As first recorded on 2026-12-04, superseded by the correction above:".
 
 ## 5. Forward constraints (decided now so Week 2 does not paint later weeks into a corner)
 - **Week 3:**
