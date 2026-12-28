@@ -1,0 +1,73 @@
+#!/bin/bash -p
+# CLAUDE.md §2: no push of a tip whose tree has not passed the eight-command loop. A tree that
+# already passed (scripts/loop.sh stamps it) pushes at once; otherwise the loop runs now on that
+# tree, exported on its own, so what is pushed is exactly what was tested.
+# Then no push of a tip whose new commits a clean session has not audited (scripts/audit.sh,
+# CLAUDE.md §5): the range is the remote's old tip, or for a new branch its merge base with main,
+# up to the pushed tip. A missing stamp runs the audit now; FAIL refuses the push.
+# Privileged mode (-p) reads no BASH_ENV and imports no shell functions, and BASH_ENV is cleared so
+# the scripts this hook runs do not read it either. The system directories go first on PATH, so git
+# and the shell tools are the system's; the loop still finds cargo after them. Replace refs and
+# grafts are off, here and in the scripts this hook runs: `git replace` or .git/info/grafts could
+# stand another commit, with another tree or history, in for a pushed tip or its base. The grafts
+# file named cannot exist, so git reads none and prints no deprecation hint.
+export PATH=/usr/bin:/bin:$PATH GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null/grafts
+unset BASH_ENV ENV
+top=$(git rev-parse --show-toplevel)
+loop="$top/scripts/loop.sh"
+audit="$top/scripts/audit.sh"
+zero=0000000000000000000000000000000000000000
+refs=$(cat)   # git sends one line per pushed ref; both passes below read them
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "$local_sha" ] || continue
+    [ "$local_sha" = "$zero" ] && continue   # deleting a remote ref tests nothing
+    if [ ! -x "$loop" ]; then
+        echo "pre-push: $loop is missing, so the loop cannot run; push refused" >&2
+        exit 1
+    fi
+    tree=$(git rev-parse --verify "$local_sha^{tree}") || exit 1
+    "$loop" --check "$tree" && continue
+    echo "pre-push: $local_ref ($local_sha, tree $tree) has no passing loop; running it now" >&2
+    "$loop" --tree "$local_sha" </dev/null >&2 || {
+        echo "pre-push: the loop failed on $local_sha; push refused (CLAUDE.md §2)" >&2
+        exit 1
+    }
+done <<<"$refs"
+# The audit, for every pushed tip. The base comes from the remote, never from a local ref a session
+# could move: the remote's old tip for this ref as git reports it, or for a new ref the remote's
+# main. A stamp counts only if its audited range reaches back to that base.
+remote=${1:-origin}
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "$local_sha" ] && [ "$local_sha" != "$zero" ] || continue
+    if [ ! -x "$audit" ]; then
+        echo "pre-push: $audit is missing, so the audit cannot run; push refused" >&2
+        exit 1
+    fi
+    # A tag is audited as the commit it names, and so is the remote's old tip
+    tip=$(git rev-parse --verify --quiet "$local_sha^{commit}") || { echo "pre-push: $local_ref ($local_sha) names no commit; push refused" >&2; exit 1; }
+    if [ "$remote_sha" != "$zero" ]; then
+        base=$(git rev-parse --verify --quiet "$remote_sha^{commit}") || {
+            echo "pre-push: $remote's tip $remote_sha is not here (fetch it first); push refused" >&2
+            exit 1
+        }
+    else
+        main=$(git ls-remote "$remote" refs/heads/main | cut -f1)
+        if [ -z "$main" ] || ! git cat-file -e "$main^{commit}" 2>/dev/null; then
+            echo "pre-push: cannot read $remote's main here (fetch it first); push refused" >&2
+            exit 1
+        fi
+        base=$(git merge-base "$tip" "$main") || { echo "pre-push: $local_ref shares no history with $remote's main; push refused" >&2; exit 1; }
+    fi
+    [ "$base" = "$tip" ] && continue   # nothing new on this ref
+    if ! git merge-base --is-ancestor "$base" "$tip"; then
+        echo "pre-push: $local_ref does not descend from $remote's tip (a rewrite); only the owner pushes that; refused" >&2
+        exit 1
+    fi
+    "$audit" --check "$tip" "$base" && continue
+    echo "pre-push: $local_ref ($tip) has no audit covering $base..; auditing it now in a separate session" >&2
+    "$audit" "$base..$tip" </dev/null >&2 || {
+        echo "pre-push: the audit of $base..$tip did not pass; push refused. Report: reports/gate1-logs/audits/$tip.md" >&2
+        exit 1
+    }
+done <<<"$refs"
+exit 0
